@@ -1,0 +1,23 @@
+{
+  "source_id": "demo-secondary",
+  "doi": "10.0000/synthetic.secondary",
+  "title": "Synthetic secondary paper",
+  "paragraphs": [
+    {
+      "paragraph_id": "body/sec[1]/p[1]",
+      "section": "Synthetic Methods",
+      "text": "Graphene oxide (GO) was purchased from Supplier X and cast as a film."
+    },
+    {
+      "paragraph_id": "body/sec[1]/p[2]",
+      "section": "Synthetic Results",
+      "text": "Fourier-transform infrared (FTIR) spectroscopy confirmed hydroxyl groups in the purchased GO film."
+    },
+    {
+      "paragraph_id": "body/sec[2]/p[1]",
+      "section": "Synthetic Results",
+      "text": "At 35 °C, the purchased GO film showed a tetracycline adsorption capacity of 80 mg/g."
+    }
+  ],
+  "note": "Entirely synthetic text for interface testing; values are not scientific observations."
+}

@@ -1,0 +1,340 @@
+{
+  "entities": [
+    {
+      "entity_id": "P-GO-CON",
+      "source_id": "demo-primary",
+      "label": "graphene oxide",
+      "aliases": ["GO"],
+      "entity_type": "material",
+      "scope": "concept",
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[1]/p[1]", "quote": "We synthesized our graphene oxide (GO) sample by a modified Hummers method.", "evidence_type": "author_methods"}
+    },
+    {
+      "entity_id": "P-GO-SAMPLE",
+      "source_id": "demo-primary",
+      "label": "GO",
+      "entity_type": "sample",
+      "scope": "instance",
+      "instance_identity": "The GO sample synthesized in the synthetic primary paper by a modified Hummers method.",
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[1]/p[1]", "quote": "We synthesized our graphene oxide (GO) sample by a modified Hummers method.", "evidence_type": "author_methods"}
+    },
+    {
+      "entity_id": "P-HUMMERS",
+      "source_id": "demo-primary",
+      "label": "modified Hummers method",
+      "entity_type": "method",
+      "scope": "concept",
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[1]/p[1]", "quote": "a modified Hummers method", "evidence_type": "author_methods"}
+    },
+    {
+      "entity_id": "P-FTIR",
+      "source_id": "demo-primary",
+      "label": "FTIR",
+      "aliases": ["Fourier-transform infrared"],
+      "entity_type": "method",
+      "scope": "concept",
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[1]/p[2]", "quote": "Fourier-transform infrared (FTIR) spectroscopy", "evidence_type": "author_methods"}
+    },
+    {
+      "entity_id": "P-MEAS",
+      "source_id": "demo-primary",
+      "label": "120 mg/g",
+      "entity_type": "measurement",
+      "scope": "instance",
+      "instance_identity": "Tetracycline adsorption capacity of the synthetic primary GO sample at 25 °C.",
+      "attributes": {"value": 120, "unit": "mg/g", "synthetic": true},
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 25 °C, our GO sample showed a tetracycline adsorption capacity of 120 mg/g.", "evidence_type": "author_direct"}
+    },
+    {
+      "entity_id": "P-TC",
+      "source_id": "demo-primary",
+      "label": "tetracycline",
+      "entity_type": "material",
+      "scope": "concept",
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[2]/p[1]", "quote": "tetracycline adsorption capacity", "evidence_type": "author_direct"}
+    },
+    {
+      "entity_id": "P-COND25",
+      "source_id": "demo-primary",
+      "label": "25 °C",
+      "entity_type": "condition",
+      "scope": "instance",
+      "instance_identity": "Adsorption temperature for the synthetic primary GO sample measurement.",
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 25 °C, our GO sample", "evidence_type": "author_direct"}
+    },
+    {
+      "entity_id": "S-GO-CON",
+      "source_id": "demo-secondary",
+      "label": "Graphene oxide",
+      "aliases": ["GO"],
+      "entity_type": "material",
+      "scope": "concept",
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[1]/p[1]", "quote": "Graphene oxide (GO) was purchased from Supplier X and cast as a film.", "evidence_type": "author_methods"}
+    },
+    {
+      "entity_id": "S-GO-SAMPLE",
+      "source_id": "demo-secondary",
+      "label": "GO",
+      "entity_type": "sample",
+      "scope": "instance",
+      "instance_identity": "The Supplier X GO purchased and cast as a film in the synthetic secondary paper.",
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[1]/p[1]", "quote": "Graphene oxide (GO) was purchased from Supplier X and cast as a film.", "evidence_type": "author_methods"}
+    },
+    {
+      "entity_id": "S-FTIR",
+      "source_id": "demo-secondary",
+      "label": "FTIR",
+      "aliases": ["Fourier-transform infrared"],
+      "entity_type": "method",
+      "scope": "concept",
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[1]/p[2]", "quote": "Fourier-transform infrared (FTIR) spectroscopy", "evidence_type": "author_methods"}
+    },
+    {
+      "entity_id": "S-MEAS",
+      "source_id": "demo-secondary",
+      "label": "80 mg/g",
+      "entity_type": "measurement",
+      "scope": "instance",
+      "instance_identity": "Tetracycline adsorption capacity of the synthetic secondary purchased GO film at 35 °C.",
+      "attributes": {"value": 80, "unit": "mg/g", "synthetic": true},
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 35 °C, the purchased GO film showed a tetracycline adsorption capacity of 80 mg/g.", "evidence_type": "author_direct"}
+    },
+    {
+      "entity_id": "S-TC",
+      "source_id": "demo-secondary",
+      "label": "tetracycline",
+      "entity_type": "material",
+      "scope": "concept",
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[2]/p[1]", "quote": "tetracycline adsorption capacity", "evidence_type": "author_direct"}
+    },
+    {
+      "entity_id": "S-COND35",
+      "source_id": "demo-secondary",
+      "label": "35 °C",
+      "entity_type": "condition",
+      "scope": "instance",
+      "instance_identity": "Adsorption temperature for the synthetic secondary purchased GO film measurement.",
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 35 °C, the purchased GO film", "evidence_type": "author_direct"}
+    }
+  ],
+  "relations": [
+    {
+      "relation_id": "P-R1",
+      "source_id": "demo-primary",
+      "subject_id": "P-GO-SAMPLE",
+      "predicate": "synthesized_by",
+      "object_id": "P-HUMMERS",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": [],
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[1]/p[1]", "quote": "We synthesized our graphene oxide (GO) sample by a modified Hummers method.", "evidence_type": "author_methods"}
+    },
+    {
+      "relation_id": "P-R2",
+      "source_id": "demo-primary",
+      "subject_id": "P-GO-SAMPLE",
+      "predicate": "characterized_by",
+      "object_id": "P-FTIR",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": [],
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[1]/p[2]", "quote": "Fourier-transform infrared (FTIR) spectroscopy was used to characterize our GO sample.", "evidence_type": "author_methods"}
+    },
+    {
+      "relation_id": "P-R3",
+      "source_id": "demo-primary",
+      "subject_id": "P-GO-SAMPLE",
+      "predicate": "has_value",
+      "object_id": "P-MEAS",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": ["25 °C"],
+      "condition_status": "reported",
+      "condition_entity_ids": ["P-COND25"],
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 25 °C, our GO sample showed a tetracycline adsorption capacity of 120 mg/g.", "evidence_type": "author_direct"}
+    },
+    {
+      "relation_id": "P-R4",
+      "source_id": "demo-primary",
+      "subject_id": "P-MEAS",
+      "predicate": "measures",
+      "object_id": "P-TC",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": [],
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[2]/p[1]", "quote": "tetracycline adsorption capacity of 120 mg/g", "evidence_type": "author_direct"}
+    },
+    {
+      "relation_id": "P-R5",
+      "source_id": "demo-primary",
+      "subject_id": "P-GO-SAMPLE",
+      "predicate": "has_condition",
+      "object_id": "P-COND25",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": [],
+      "evidence": {"source_id": "demo-primary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 25 °C, our GO sample showed a tetracycline adsorption capacity of 120 mg/g.", "evidence_type": "author_direct"}
+    },
+    {
+      "relation_id": "S-R1",
+      "source_id": "demo-secondary",
+      "subject_id": "S-GO-SAMPLE",
+      "predicate": "characterized_by",
+      "object_id": "S-FTIR",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": [],
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[1]/p[2]", "quote": "Fourier-transform infrared (FTIR) spectroscopy confirmed hydroxyl groups in the purchased GO film.", "evidence_type": "author_methods"}
+    },
+    {
+      "relation_id": "S-R2",
+      "source_id": "demo-secondary",
+      "subject_id": "S-GO-SAMPLE",
+      "predicate": "has_value",
+      "object_id": "S-MEAS",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": ["35 °C"],
+      "condition_status": "reported",
+      "condition_entity_ids": ["S-COND35"],
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 35 °C, the purchased GO film showed a tetracycline adsorption capacity of 80 mg/g.", "evidence_type": "author_direct"}
+    },
+    {
+      "relation_id": "S-R3",
+      "source_id": "demo-secondary",
+      "subject_id": "S-MEAS",
+      "predicate": "measures",
+      "object_id": "S-TC",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": [],
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[2]/p[1]", "quote": "tetracycline adsorption capacity of 80 mg/g", "evidence_type": "author_direct"}
+    },
+    {
+      "relation_id": "S-R4",
+      "source_id": "demo-secondary",
+      "subject_id": "S-GO-SAMPLE",
+      "predicate": "has_condition",
+      "object_id": "S-COND35",
+      "claim_origin": "current_authors",
+      "polarity": "asserted",
+      "conditions": [],
+      "evidence": {"source_id": "demo-secondary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 35 °C, the purchased GO film showed a tetracycline adsorption capacity of 80 mg/g.", "evidence_type": "author_direct"}
+    }
+  ],
+  "alignment_decisions": [
+    {
+      "decision_id": "A1",
+      "candidate_id": "C-ee6458d03f",
+      "action": "merge_concept",
+      "entity_ids": ["P-GO-CON", "S-GO-CON"],
+      "canonical_id": "P-GO-CON",
+      "canonical_label": "graphene oxide (GO), material concept",
+      "rationale": "Both passages explicitly equate graphene oxide with GO; only the shared material concept is merged, not either physical sample."
+    },
+    {
+      "decision_id": "A2",
+      "candidate_id": "C-bec264b145",
+      "action": "keep_separate",
+      "entity_ids": ["P-GO-CON", "S-GO-SAMPLE"],
+      "rationale": "The primary member is a general material concept, whereas the secondary member is a purchased and cast physical film instance."
+    },
+    {
+      "decision_id": "A3",
+      "candidate_id": "C-989eb0020f",
+      "action": "keep_separate",
+      "entity_ids": ["P-GO-SAMPLE", "S-GO-CON"],
+      "rationale": "The primary member is a laboratory-synthesized physical sample, whereas the secondary member is a general material concept."
+    },
+    {
+      "decision_id": "A4",
+      "candidate_id": "C-3fa715a1e3",
+      "action": "keep_separate",
+      "entity_ids": ["P-GO-SAMPLE", "S-GO-SAMPLE"],
+      "rationale": "One specimen was synthesized by a modified Hummers method and the other was purchased from Supplier X and cast as a film; no shared batch identity is reported."
+    },
+    {
+      "decision_id": "A5",
+      "candidate_id": "C-e462dc0f06",
+      "action": "merge_concept",
+      "entity_ids": ["P-FTIR", "S-FTIR"],
+      "canonical_id": "P-FTIR",
+      "canonical_label": "Fourier-transform infrared (FTIR) spectroscopy, method concept",
+      "rationale": "Both papers expand FTIR as Fourier-transform infrared spectroscopy; the shared method concept is aligned without merging the characterized samples."
+    },
+    {
+      "decision_id": "A6",
+      "candidate_id": "C-96231b8dfb",
+      "action": "merge_concept",
+      "entity_ids": ["P-TC", "S-TC"],
+      "canonical_id": "P-TC",
+      "canonical_label": "tetracycline, material concept",
+      "rationale": "Both passages name the same adsorbate concept; this decision does not combine either adsorption measurement or condition."
+    },
+    {
+      "decision_id": "A7",
+      "candidate_id": "C-9ae60b5f9d",
+      "action": "keep_separate",
+      "entity_ids": ["P-COND25", "S-COND35"],
+      "rationale": "The measurements were reported at 25 °C and 35 °C respectively, so neither temperature may be transferred to the other paper."
+    },
+    {
+      "decision_id": "A8",
+      "candidate_id": "C-846f1ca582",
+      "action": "keep_separate",
+      "entity_ids": ["P-MEAS", "S-MEAS"],
+      "rationale": "The values 120 mg/g and 80 mg/g belong to different source-specific samples and temperatures and must remain separate measurement instances."
+    }
+  ],
+  "queries": [
+    {
+      "query_id": "Q1",
+      "question": "Which methods are directly attached to the synthetic primary GO sample?",
+      "spec": {"op": "neighbors", "entity_id": "P-GO-SAMPLE", "direction": "out", "predicates": ["synthesized_by", "characterized_by"], "max_depth": 1}
+    },
+    {
+      "query_id": "Q2",
+      "question": "What adsorption value and temperature are bound to the synthetic primary GO sample?",
+      "spec": {"op": "relations", "entity_id": "P-GO-SAMPLE", "direction": "out", "predicates": ["has_value"], "source_id": "demo-primary"}
+    },
+    {
+      "query_id": "Q3",
+      "question": "What adsorption value and temperature are bound to the synthetic secondary purchased GO film?",
+      "spec": {"op": "relations", "entity_id": "S-GO-SAMPLE", "direction": "out", "predicates": ["has_value"], "source_id": "demo-secondary"}
+    },
+    {
+      "query_id": "Q4",
+      "question": "Is there a directed characterization path from the primary sample to the shared FTIR method concept?",
+      "spec": {"op": "path", "source_entity_id": "P-GO-SAMPLE", "target_entity_id": "P-FTIR", "direction": "out", "max_depth": 2}
+    },
+    {
+      "query_id": "Q5",
+      "question": "Does either supplied passage directly support an outperforms relation from the primary GO sample?",
+      "spec": {"op": "relations", "entity_id": "P-GO-SAMPLE", "direction": "out", "predicates": ["outperforms"]}
+    }
+  ],
+  "uncertainties": [
+    {
+      "code": "no_pdf_pages",
+      "description": "This synthetic interface example supplies organizer-style JATS paragraph IDs only; no original PDF page locations are claimed."
+    },
+    {
+      "code": "synthetic_data",
+      "description": "All text, identifiers and numbers in this example are synthetic and demonstrate the interface only."
+    }
+  ],
+  "conflicts": [
+    {
+      "conflict_id": "D1",
+      "kind": "cross_paper_difference",
+      "entity_ids": ["P-MEAS", "S-MEAS", "P-COND25", "S-COND35"],
+      "description": "The synthetic values differ under different sample identities and temperatures; this is a preserved contextual difference, not a direct logical contradiction.",
+      "resolution": "preserved_distinct_contexts",
+      "evidence": [
+        {"source_id": "demo-primary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 25 °C, our GO sample showed a tetracycline adsorption capacity of 120 mg/g.", "evidence_type": "author_direct"},
+        {"source_id": "demo-secondary", "paragraph_id": "body/sec[2]/p[1]", "quote": "At 35 °C, the purchased GO film showed a tetracycline adsorption capacity of 80 mg/g.", "evidence_type": "author_direct"}
+      ]
+    }
+  ],
+  "result_fields": {}
+}

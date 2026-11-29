@@ -1,0 +1,24 @@
+{
+  "case_id": "synthetic-demo",
+  "doi": "10.0000/synthetic.primary",
+  "title": "Synthetic primary paper",
+  "authors": ["Example Author A"],
+  "output_contract": {
+    "type": "object",
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"type": "string"},
+      "sources": {"type": "array"},
+      "entities": {"type": "array"},
+      "relations": {"type": "array"},
+      "alignment_decisions": {"type": "array"},
+      "queries": {"type": "array"},
+      "uncertainties": {"type": "array"},
+      "conflicts": {"type": "array"},
+      "change_records": {"type": "array"},
+      "artifacts": {"type": "array"},
+      "validation": {"type": "object"}
+    },
+    "required": ["case_id", "status", "sources", "entities", "relations", "alignment_decisions", "queries", "uncertainties", "conflicts", "change_records", "artifacts", "validation"]
+  }
+}

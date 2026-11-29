@@ -1,0 +1,23 @@
+{
+  "source_id": "demo-primary",
+  "doi": "10.0000/synthetic.primary",
+  "title": "Synthetic primary paper",
+  "paragraphs": [
+    {
+      "paragraph_id": "body/sec[1]/p[1]",
+      "section": "Synthetic Methods",
+      "text": "We synthesized our graphene oxide (GO) sample by a modified Hummers method."
+    },
+    {
+      "paragraph_id": "body/sec[1]/p[2]",
+      "section": "Synthetic Methods",
+      "text": "Fourier-transform infrared (FTIR) spectroscopy was used to characterize our GO sample."
+    },
+    {
+      "paragraph_id": "body/sec[2]/p[1]",
+      "section": "Synthetic Results",
+      "text": "At 25 °C, our GO sample showed a tetracycline adsorption capacity of 120 mg/g."
+    }
+  ],
+  "note": "Entirely synthetic text for interface testing; values are not scientific observations."
+}

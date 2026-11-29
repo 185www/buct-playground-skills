@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "source_id": "demo-primary",
+      "role": "primary",
+      "doi": "10.0000/synthetic.primary",
+      "title": "Synthetic primary paper",
+      "authors": ["Example Author A"],
+      "license": "CC-BY-4.0",
+      "sha256": "synthetic-not-a-real-source-hash"
+    },
+    {
+      "source_id": "demo-secondary",
+      "role": "secondary",
+      "doi": "10.0000/synthetic.secondary",
+      "title": "Synthetic secondary paper",
+      "authors": ["Example Author B"],
+      "license": "CC-BY-4.0",
+      "sha256": "synthetic-not-a-real-source-hash"
+    }
+  ],
+  "note": "Entirely synthetic interface example; not an official case or a real paper."
+}
