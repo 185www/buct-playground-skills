@@ -51,11 +51,15 @@ python "$S/scripts/methods_workbench.py" candidates \
 
 Candidate extraction is a recall aid, not a fact extractor. Confirm every selected candidate against its source and scope. Record units exactly; distinguish instance, accumulated, effective, nominal, and overridden values. Never copy a neighboring row, split, model, figure panel, or experimental phase merely because its value is plausible.
 
-### 3. Build evidence and gap ledgers before polishing
+### 3. Build a working evidence set without delaying the draft
 
-Write `/app/work/facts.jsonl`, one JSON object per line, using the schema in `references/method.md`. Each material fact used in the chapter needs a stable ID, category, statement, scope, source ID, locator, and shortest sufficient contiguous quote. Add `target`, an exact chapter substring, to bind the evidence to the prose. Keep separate facts for distinct steps, runs, models, splits, and conditions.
+Prioritize evidence needed for the requested deliverable; do not turn candidate mining into an exhaustive archive of unused details. As soon as the core procedures, settings, and outcomes have verified support, begin the complete-in-scope draft in step 4 and extend the ledgers alongside it. A large ledger cannot substitute for missing manuscript prose.
+
+Write `/app/work/facts.jsonl`, one JSON object per line, using the schema in `references/method.md`. Each material fact used in the chapter needs a stable ID, category, statement, scope, source ID, locator, and shortest sufficient contiguous quote. When its sentence is written, add `target`, an exact chapter substring, to bind the evidence to the prose. Keep separate facts for distinct steps, runs, models, splits, and conditions.
 
 Write `/app/work/gaps.jsonl` for missing information, unreadable evidence, conflicts, and author-confirmation items. A conflict record must preserve every competing value and source; do not silently choose one. Use “not reported in supplied materials” only after checking the available relevant sources. Distinguish that statement from “not applicable” and from a tool failure. Failed textual extractions are also added automatically to the final uncertainty ledger; only an Agent-supplied `unreadable` or `tool_failure` gap with the same `source_id` suppresses that duplicate automatic row, not an unrelated missing-parameter note. `finalize` likewise adds an `AUTO-CONFLICT-*` gap when facts with the same category, name, and exact scope carry different values, unless an existing conflict gap already covers all involved fact IDs. This exact-scope aid does not prove that differently named or scoped values agree.
+
+For a full-chapter request, state each consequential uncertainty briefly beside the affected claim in the manuscript, including its reproduction or interpretation impact; retain the detailed author question in the gap ledger. Do not reduce the manuscript to a list of gaps or repeat a generic disclaimer after every paragraph.
 
 For a narrowly scoped task, use `/app/work/coverage.json` as documented in `references/method.md` to explain genuinely non-applicable baseline categories. Never use it to hide a missing requested element.
 
@@ -65,9 +69,19 @@ If the output contract contains fields not covered by the canonical artifacts, s
 
 ### 4. Draft the requested artifact and save early
 
-Write `/app/work/chapter.md` in the requested language and format. Organize by research procedure or experimental question rather than by source filename. Make each procedural step's input, operation, output, and decision criterion explicit when supported. Separate training, validation, and test conditions; identify datasets, versions, preprocessing, split sizes/ratios, randomization, subset use, baselines, budgets, metrics, repetitions, seeds, software/hardware, and commands only to the extent supported.
+Write `/app/work/chapter.md` in the requested language and format. Organize by research procedure or experimental question rather than by source filename. For a full Methods/Experiments request, deliver coherent, standalone scholarly prose with the requested main sections and substantive paragraphs. An outline, checklist, ledger dump, collection of gap statements, or parameter table alone is not the chapter; a table may supplement prose but must not replace the procedure or comparison narrative. A narrowly scoped request remains narrow.
 
-Keep the formal prose clean. Put evidence IDs and locators in the accompanying mapping rather than adding decorative citations or fabricated references. Use firm wording for reported observations, attribution for authors' interpretations, and explicit labels for inference. Do not insert common values, versions, hardware, repeat counts, commands, or limitations from prior knowledge.
+Draft the whole requested scope early, even if secondary uncertainties remain. Every requested section should contain its supported content or a specific, bounded statement of what cannot be determined—never an empty heading, `TODO`, or generic placeholder. Save this first complete-in-scope draft before optional polishing, then use targeted source reads for omissions. Do not wait for a perfect ledger while the manuscript remains a skeleton.
+
+Use the coverage map in `references/method.md` §4 without treating its example headings as mandatory:
+
+- **Methods:** integrate material/model/dataset identity and versions, samples and preprocessing, ordered operations or training, effective parameters with units, and validation/model-selection conditions. Make each procedural step's input, operation, output, and decision criterion explicit when supported.
+- **Experiments:** identify the evaluated systems and split, inference/evaluation conditions, metrics and their direction or units where reported, baselines and controlled or differing conditions, budgets, repetitions, aggregation, dispersion or intervals, and statistical treatment.
+- **Reproducibility and limitations:** connect code/data versions, environment, seeds, and commands to the relevant run; distinguish supplied, executed, and derived results; state concrete failure regimes and reproduction impacts.
+
+Separate training, validation, and test conditions and configured/default/overridden/logged-observed values. Do not transfer values across models, folds, runs, specimens, or phases. Keep important values and units in the prose as well as any requested table. If repeat counts are reported but aggregation is not, say so and do not invent a mean, error bar, or significance claim. Likewise, do not claim equal budgets, controlled conditions, or superiority without evidence for the comparison.
+
+Keep the formal prose clean and proportional to the requested length. Put evidence IDs and locators in the accompanying mapping rather than adding decorative citations or fabricated references, unless inline evidence is explicitly requested. Use firm wording for reported observations, attribution for authors' interpretations, and explicit labels for inference. Do not insert common values, versions, hardware, repeat counts, commands, or limitations from prior knowledge.
 
 Run `finalize` once a complete-in-scope first draft exists, then improve it incrementally:
 
@@ -85,6 +99,8 @@ Generate quantitative figures only from traced data, with matching variables, tr
 ### 6. Audit and finalize without repair loops
 
 Review `finalize` output and `/app/output/audit.json`. Check missing contract fields, absent evidence, quote/source mismatch, target/prose mismatch, possible numeric mismatch, conflicting scoped values, and uncovered baseline categories. Deterministic identity, source, quote, locator, target, and scope failures appear in both `warnings` and `blocking_warnings`; they lower a requested `complete` status to `partial`. Numeric/coverage prompts and disclosed conflicts remain warnings for contextual review. Inspect a sample against originals, including at least one table/figure-bound value when present. A passed audit proves only that its explicit checks passed, not scientific correctness.
+
+Then read the saved chapter as its recipient, independently of the ledgers. Confirm that requested sections are substantive prose; that data flow and training/validation/test order are intelligible; that each comparison names the systems, split, metric, and budget or discloses what is unknown; and that repeat units and aggregation are stated or explicitly unresolved. Check that material numeric and procedural claims retain their scoped fact bindings and that consequential uncertainties appear beside the affected claims. These are Agent drafting checks, not additional deterministic status gates; address genuine omissions with one targeted revision rather than adding validation loops.
 
 Fix consequential issues once using targeted source reads; do not repeatedly regenerate the whole chapter for cosmetic warnings. When all requested deliverables are substantively present, run:
 
@@ -104,7 +120,7 @@ For an explicitly requested DOCX, `--docx` uses `pandoc` when installed; otherwi
 - **Conflicting config, log, code, or paper:** retain both claims with locators, explain the affected reproducibility condition, and ask a targeted author question.
 - **Missing dataset version, split, seed, environment, or command:** mark it not reported and specify the failed reproduction step; never fill from convention.
 - **Permission/tool/service failure:** name the failed operation and affected artifact; do not claim execution, export, rendering, or verification succeeded.
-- **Budget pressure:** prioritize chapter, contract fields, and fact/source mapping; save with `partial` before optional enhancements.
+- **Budget pressure:** prioritize a complete-in-scope chapter and contract fields, then their fact/source mappings; save with `partial` before optional enhancements. Never trade an unfinished manuscript for an exhaustive candidate list or ledger.
 
 ## Minimal example and maintenance
 

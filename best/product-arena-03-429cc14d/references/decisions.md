@@ -117,6 +117,8 @@ Maps an old bibliography label (for example `1`, `2`, or a bracketed key) to a s
 
 Reviews existing citations without changing their textual claim. Use `supports`, `partially_supports`, `contradicts`, `not_relevant`, or `uncertain`. Record contrary and partial findings rather than forcing agreement. An anchor matching multiple citation occurrences is not applied unless `apply_to_all` is true. A `citation_id` from a prior `audit.json` is unambiguous when decisions and manuscript have not changed.
 
+When `evidence.record_ids` is supplied, every ID must belong to the matched citation's source records; a mismatch is an error and leaves the verdict `not_semantically_reviewed`. For either insertions or reviews, if `evidence.source` is the originating multi-record library, quote matching is restricted to the selected records' abstracts/raw fields rather than the whole file.
+
 ### `text_edits` and `removals`
 
 Targets are exact and outside the rebuilt bibliography. `text_edits` require a reason. `{{cite:R0001}}` placeholders are resolved and then renumbered with all other citations. These mechanisms are for requested corrections and format conversion, not for adding unsupported scientific content.

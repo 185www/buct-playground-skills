@@ -116,7 +116,27 @@ Before finishing:
 3. Verify title, authors, year, version and identifiers from the supplied material; leave unreported fields null and state the uncertainty.
 4. Ensure `/app/output/result.json` has the real `case_id`, all original output fields, an honest status where defined and no unresolved `$use` object. Confirm `run-status.json` is present and the final build's `validation.json` has no errors.
 5. If an RDF library is already available, parse `nanopublications.trig` and check the linked Head/assertion/provenance/publication-info graphs and provenance-to-assertion reference. Do not install a new runtime dependency merely for this optional check; the exporter itself uses only the standard library.
-6. If time remains, improve missing required content first, then over-broad evidence or unsupported confidence. Do not spend the remaining budget on optional polish.
+6. With RDFLib or another SPARQL 1.1 engine already available, use `queries/claim-evidence.rq` for a read-only, claim-by-claim verification view. It joins each assertion to its numeric bindings, evidence excerpt/role/hash, source identity/hash, unit/page/bbox locators, and scoped-absence search. Multiple claims and multiple evidence items remain separate rows; `OPTIONAL` patterns keep evidence-free `not_reported` claims visible. For RDFLib, save the compact review table without changing JSON or TriG:
+
+   ```bash
+   python - <<'PY'
+   import csv
+   from pathlib import Path
+   from rdflib import Dataset
+   dataset = Dataset()
+   dataset.default_union = True
+   dataset.parse("/app/output/nanopublications.trig", format="trig")
+   query = Path("/skills/weekly-skill/queries/claim-evidence.rq").read_text(encoding="utf-8")
+   answer = dataset.query(query)
+   with open("/app/output/claim-evidence.tsv", "w", encoding="utf-8", newline="") as handle:
+       writer = csv.writer(handle, delimiter="\t")
+       writer.writerow([str(var) for var in answer.vars])
+       writer.writerows(["" if value is None else str(value) for value in row] for row in answer)
+   PY
+   ```
+
+   The TSV is a review projection, not a scientific-correctness score. Check each direct quote against the claim and each numeric binding against its indicated evidence ID; for table cells also inspect row/column evidence. If no SPARQL engine is available, use the already resolved `result.json` and `context` command instead.
+7. If time remains, improve missing required content first, then over-broad evidence or unsupported confidence. Do not spend the remaining budget on optional polish.
 
 ## Failure handling
 
@@ -134,5 +154,6 @@ Before finishing:
 - `references/schema.md`: field dictionary, controlled vocabulary, coverage and projection rules.
 - `references/method.md`: atomicity, evidence minimality, table binding, provenance, conflict, de-duplication and audit criteria.
 - `references/synthetic-examples.md`: 20 synthetic decomposition examples and a reusable review question set.
+- `queries/claim-evidence.rq`: portable read-only SPARQL 1.1 claim/evidence/source review query for the four-graph TriG export.
 
 Maintenance: version 1.2.1-local; standard-library Python code, no network service and no undeclared personal files. Test changes with synthetic valid, malformed and deliberately mutated claim/evidence pairs before release. The local development suite uses RDFLib only as an independent TriG parser oracle; RDFLib is not a submitted runtime dependency.

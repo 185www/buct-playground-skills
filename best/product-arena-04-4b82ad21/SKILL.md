@@ -14,10 +14,10 @@ This Skill does **not** supply official-case answers, claim global literature co
 ## Runtime and resources
 
 - Skill root: `S=/skills/weekly-skill`; resolve resources from `S`, never from the caller's current directory.
-- Core script: `$S/scripts/evidence_workbench.py`, version 1.0.1; Python 3.10+ standard library only.
+- Core script: `$S/scripts/evidence_workbench.py`, version 1.0.0; Python 3.10+ standard library only.
 - PDF text extraction uses the declared preinstalled `pdftotext`. Use the declared PDF render/OCR tools for scanned or failed text extraction. Do not assume a text sidecar exists.
 - Core operation needs no network, package installation, personal files, or writes inside the Skill directory. External retrieval is optional only when the case permits it and a retrieval tool is available.
-- Read the schema and method as needed: `$S/references/draft-schema.md`, `$S/references/method.md`, `$S/references/checklist.md`. A deliberately synthetic invocation is in `$S/references/minimal-example.md`.
+- Before editing `draft.json`, read `$S/references/draft-schema.md` and `$S/references/method.md` once. After the first build, use `$S/references/checklist.md` for one focused semantic and coherence review. Consult `$S/references/minimal-example.md` only when the invocation or record shape is unclear; do not reread the full documentation between revisions.
 
 ## Required execution sequence
 
@@ -63,27 +63,30 @@ Edit `/app/work/draft.json`; the initializer creates the full skeleton. Follow `
 - `claims`: atomic `external_fact`, `external_limitation`, `target_method`, `target_result`, `synthesis`, or `author_proposal` statements. External and target claims bind minimal verbatim evidence to `source_id` and a physical PDF page or text section/line locator. Numeric table evidence also needs `table`, `row`, and `column` context.
 - `references`: exact citation key, title, authors array, year, venue/source, and source identity. Copy metadata from supplied material; do not invent DOI, venue, year, or authorship.
 - `related_work_groups`: organize by problem setting, methodological route, or technical assumptions. Compare works on shared dimensions such as task, route, data/evaluation, and limitations. A multi-work group needs a synthesis claim based on at least two claims; headings alone do not constitute comparison.
-- `gaps`: derive each scoped gap from at least one documented `external_limitation` (directly or through a synthesis), explain why it matters, and link contributions that address it. Absence of mention is not evidence of absence. Do not write “no prior work”, “for the first time”, “首次”, or equivalent field-wide novelty from the supplied corpus.
-- `contributions`: bind every method/empirical/theoretical/resource contribution to actual target-paper claims and section references. Precise or comparative empirical contributions require `target_result` evidence, not a method description or proposal. Preserve the measured sample, comparator, metric, units, and scope.
+- `gaps`: derive each scoped gap from at least one documented `external_limitation` (directly or through a synthesis), explain why it matters, and link contributions that address it. Make `addressed_by_contribution_ids` and each linked contribution's `gap_ids` describe the same actual relationship; shared keywords alone do not establish that a contribution responds to a gap. Absence of mention is not evidence of absence. Do not write “no prior work”, “for the first time”, “首次”, or equivalent field-wide novelty from the supplied corpus.
+- `contributions`: bind every method/empirical/theoretical/resource contribution to actual target-paper claims and section references. In the prose, identify the specific gap condition the contribution addresses without claiming that the whole problem is solved. Precise or comparative empirical contributions require `target_result` evidence, not a method description or proposal. Preserve the measured sample, comparator, metric, units, and scope.
 - `source_decisions`, `changes`, and `uncertainties`: record actual decisions, edits, conflicts, missing materials, and items needing author confirmation. Revision mode requires substantive before/after records.
 
 A claim whose support is an inference must set `support: "inference"` and provide explicit `scope` and `qualifier`. Preserve contradictory evidence instead of converting it into consensus.
 
 ### 4. Write the requested manuscript with internal bindings
 
-Write clean, connected prose in `manuscript.sections`; use paragraph roles `background`, `related_work`, `gap`, and `contributions`. Case-specific structure overrides the default headings, but retain these roles for audit. The default narrative is:
+Write the actual requested Introduction and Related Work body in `manuscript.sections`; do not substitute an outline, headings, evidence tables, or graph records for developed prose. Use paragraph roles `background`, `related_work`, `gap`, and `contributions`. Case-specific structure, length, and audience override the default headings and paragraph organization, but retain these roles for audit. When the case does not prescribe a template, use this compact narrative:
 
-1. concrete research context and technical/problem constraints, with citations on specific clauses;
-2. a scoped unresolved problem motivated by cited limitations;
-3. the present approach and evidence-aligned contributions;
-4. route-based Related Work paragraphs that compare assumptions, methods, evaluation, and limitations rather than summarize one paper at a time.
+1. an Introduction opening that establishes the concrete research context and technical/problem constraints, with citations on specific clauses;
+2. a development paragraph that compares the main supplied routes or findings and exposes the unresolved condition;
+3. a scoped gap paragraph that separates cited limitation premises from the inference, states why the condition matters, and avoids field-wide novelty;
+4. an approach/contribution paragraph that names the condition being addressed and presents only evidence-aligned contributions;
+5. coherent Related Work paragraphs, normally one per meaningful route/problem group, that compare assumptions, methods, evaluation, and limitations rather than summarize one paper at a time.
 
-Place markers immediately after the exact clause they audit:
+These are argument moves, not a mandatory paragraph count. Merge or shorten moves for a small evidence set; never pad, duplicate summaries, or invent sources to fit the pattern. Each developed paragraph should have a clear topic, evidence-bearing development, and—where useful—a closing comparison or transition. Connect paragraphs through real contrast, shared limitations, consequences, or responses rather than boilerplate. Related Work must deepen the comparison instead of repeating the Introduction.
+
+Place markers immediately after the exact clause they audit. If a sentence contains independently sourced propositions, split it or bind each proposition separately; a marker at sentence or paragraph end must not stand for all preceding statements. Cite each work at its source-specific premise, and put a synthesis marker only on the comparison actually derived from those premises. In a gap paragraph, mark the limitation evidence and the inferred gap separately. In a contribution paragraph, bind the target method/result and the exact contribution statement:
 
 ```text
 A precise paraphrase of the cited finding. [[claim:C001]]
-The scoped gap sentence. [[gap:G001]]
-The exact contribution sentence. [[claim:C006]] [[contribution:K001]]
+The cited limitation premise. [[claim:C002]] The scoped gap inferred from it. [[gap:G001]]
+The exact contribution sentence responding to that condition. [[claim:C006]] [[contribution:K001]]
 ```
 
 The `statement` in a claim/gap/contribution record must be an exact clause in its marked primary-manuscript paragraph. Use `[[claim:...]]` instead of hand-numbering generated citations. The builder renders `numeric`, `author-year`, `pandoc`, or `none` citations in first-appearance order and removes internal markers from clean prose.
@@ -98,7 +101,7 @@ python3 "$S/scripts/evidence_workbench.py" build --work /app/work --output /app/
 
 Run the first build as soon as all four components exist in minimally complete form. The builder always leaves a structured partial result when validation fails. It writes clean editable artifacts and an audit; it does not require repeated repair loops. Do not manually edit `result.json` or script-generated fields.
 
-Then perform one focused semantic review using `$S/references/checklist.md`: verify source-to-clause meaning, negation, modality, causality, comparison direction, units, sample scope, table row/column identity, gap logic, and contribution strength. Exact quote matching cannot detect a faithful quote attached to a reversed or unrelated claim. Remove or qualify unsupported statements rather than cycling through cosmetic rewrites. Rebuild after substantive fixes.
+Then perform one focused semantic and coherence review using `$S/references/checklist.md`: verify source-to-clause meaning, negation, modality, causality, comparison direction, units, sample scope, table row/column identity, gap logic, gap–contribution correspondence, contribution strength, and the handoff between adjacent paragraphs. Read the clean manuscript once to catch repeated summaries or abrupt transitions that the graph audit cannot detect. Exact quote matching cannot detect a faithful quote attached to a reversed or unrelated claim. Remove or qualify unsupported statements and repair genuine logical breaks rather than cycling through cosmetic rewrites. Rebuild after substantive fixes.
 
 Recommended budget allocation: finish inventory and essential reading by about 250 seconds; save a minimal complete draft by about 500 seconds; finish semantic review by about 750 seconds; reserve the remaining time for final build and disk checks. Avoid one request per reference, repeated whole-document review, or expanding entire tables into the model context.
 

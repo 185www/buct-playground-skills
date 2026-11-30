@@ -25,7 +25,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 
-VERSION = "1.0.1"
+VERSION = "1.0.0"
 ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
 CLAIM_MARKER = re.compile(r"\[\[claim:([A-Za-z][A-Za-z0-9_-]{0,63})\]\]")
@@ -683,23 +683,6 @@ def render_document(document: dict, claims: dict, references: dict, groups: dict
     return "\n".join(lines).strip() + "\n"
 
 
-def render_structured_document(document: dict, claims: dict, references: dict, style: str, numbers: dict) -> dict:
-    """Preserve the editable document shape while cleaning paragraph markup."""
-    if not isinstance(document, dict):
-        return {}
-    structured = copy.deepcopy(document)
-    sections = structured.get("sections", [])
-    if not isinstance(sections, list):
-        return structured
-    for section in sections:
-        if not isinstance(section, dict) or not isinstance(section.get("paragraphs"), list):
-            continue
-        for paragraph in section["paragraphs"]:
-            if isinstance(paragraph, dict):
-                paragraph["text"] = render_text(str(paragraph.get("text", "")), claims, references, style, numbers)
-    return structured
-
-
 def evidence_map_markdown(claims: list[dict], gaps: list[dict], contributions: list[dict]) -> str:
     lines = ["# Claim–evidence map", "", "Exact excerpts and locators support auditability; they do not prove semantic adequacy.", ""]
     for claim in claims:
@@ -1278,7 +1261,6 @@ def build_context(draft: dict, index: dict, work: Path, output: Path, case_id: o
         if key not in numbers:
             add_issue(audit, "warnings", "uncited_reference", f"Reference {key} is declared but never cited; it is omitted from the rendered reference list.")
     rendered = {label: render_document(doc, claims, references, groups, style, numbers) for label, doc in documents.items() if isinstance(doc, dict)}
-    structured_rendered = {label: render_structured_document(doc, claims, references, style, numbers) for label, doc in documents.items() if isinstance(doc, dict)}
     for label, text in rendered.items():
         if ANY_MARKER.search(text):
             add_issue(audit, "errors", "unresolved_marker", f"Rendered document {label} still contains an internal marker.")
@@ -1337,7 +1319,6 @@ def build_context(draft: dict, index: dict, work: Path, output: Path, case_id: o
         "title": primary.get("title", "") if isinstance(primary, dict) else "",
         "manuscript": rendered.get("manuscript", ""),
         "variants": rendered,
-        "structured_variants": structured_rendered,
         "introduction": "\n\n".join(part for part in intro_parts if part),
         "related_work": "\n\n".join(part for part in related_parts if part),
         "background": "\n\n".join(part for part in background_parts if part),
@@ -1586,22 +1567,6 @@ def language_variant_for_field(name: str, variants: dict) -> tuple[str | None, b
 
 def project_fields(result: dict, specs: dict[str, object], context: dict) -> None:
     for name, spec in specs.items():
-        canonical = canonical_kind(name)
-        if canonical == "manuscript" and infer_type(spec) == "object":
-            # A structured manuscript is a document, not a nested result envelope.
-            # Project it before generic child-field handling so its `sections` array
-            # is retained instead of being mistaken for an unmapped output field.
-            variant_label, language_requested = language_variant_for_field(name, context["variants"])
-            structured_variants = context.get("structured_variants", {})
-            if variant_label:
-                value = structured_variants.get(variant_label, {})
-            elif language_requested:
-                value = {}
-                add_issue(context["audit"], "errors", "missing_variant_output", f"Language-specific field {name!r} has no matching generated variant; primary text was not substituted.")
-            else:
-                value = structured_variants.get("manuscript", {})
-            result[name] = copy.deepcopy(value) if isinstance(value, dict) else {}
-            continue
         child_specs, _ = nested_field_specs(spec)
         if child_specs:
             child = result.get(name)
@@ -1612,6 +1577,7 @@ def project_fields(result: dict, specs: dict[str, object], context: dict) -> Non
             project_fields(child, child_specs, context)
             result[name] = child
             continue
+        canonical = canonical_kind(name)
         if canonical:
             value = canonical_value(canonical, context)
             if canonical == "manuscript":
@@ -1830,7 +1796,6 @@ def initial_result(case: dict, output: Path, contract: object) -> None:
         "title": "",
         "manuscript": "",
         "variants": {"manuscript": ""},
-        "structured_variants": {"manuscript": {"title": "", "sections": []}},
         "introduction": "",
         "related_work": "",
         "background": "",

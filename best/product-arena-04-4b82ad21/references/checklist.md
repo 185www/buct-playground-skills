@@ -33,23 +33,30 @@ A correct quote on the wrong page, a correct number in the wrong row, and a genu
 
 ## Background and Related Work
 
+- [ ] The deliverable contains the full requested Introduction and Related Work body prose, not only headings, an outline, an evidence table, or graph records.
 - [ ] The background establishes a concrete problem and technical/scientific constraint rather than generic importance.
-- [ ] Citations sit beside the clauses they support, not only in an ambiguous paragraph-end bundle.
+- [ ] Each paragraph has a clear role in the argument; evidence sentences and the closing comparison/transition develop that role rather than repeat a topic slogan.
+- [ ] Citations sit beside the exact clauses they support, not only in an ambiguous sentence- or paragraph-end bundle. Multi-source sentences are split or separately bound so no citation supports an unrelated proposition.
 - [ ] Groups have explicit problem/method/assumption rationales and shared comparison dimensions.
-- [ ] Multi-work groups contain actual comparison/synthesis, not one-summary-per-paper prose or chronology alone.
+- [ ] Multi-work groups contain actual comparison/synthesis, not one-summary-per-paper prose or chronology alone; each synthesis rests on the cited source-specific premises.
 - [ ] Key, representative, and recent supplied works are covered or deliberately excluded with reasons.
+- [ ] Related Work adds analytical comparison beyond the Introduction instead of repeating the same summaries.
 
 ## Gap and contributions
 
-- [ ] Every gap descends from at least one documented external limitation or a synthesis of such limitations.
-- [ ] The gap states why the unresolved condition matters and is scoped to the evidence actually reviewed.
+- [ ] Every gap descends from at least one documented external limitation or a synthesis of such limitations, and the prose visibly distinguishes the cited premise from the inferred gap.
+- [ ] The gap states why the unresolved condition matters and is scoped to the evidence actually reviewed; it introduces no unsupported factual premise.
 - [ ] Absence of mention has not been converted into field-wide absence; no unsupported `first`/`no prior work`/`首次` claim remains.
 - [ ] Each contribution links to actual target-paper sections and appropriate target claims.
+- [ ] For every claimed gap–contribution relationship, the gap's `addressed_by_contribution_ids`, the contribution's `gap_ids`, and the prose describe the same actual response; shared keywords alone are not treated as a mapping.
+- [ ] The approach/contribution paragraph names the specific condition it addresses, without claiming that a method description or a limited experiment solves the entire gap.
 - [ ] Every numeric/comparative empirical contribution has direct result-level evidence and preserves its measured scope.
 - [ ] Method descriptions, proposals, and future work are not represented as achieved improvements.
 
-## Language, changes, and boundaries
+## Language, coherence, changes, and boundaries
 
+- [ ] Adjacent paragraphs form a readable chain from context and constraints to comparison, gap, approach, and contributions; transitions express real contrast, consequence, or response rather than boilerplate.
+- [ ] Repeated summaries, dangling references, abrupt list-like openings, and duplicated Introduction/Related Work prose have been removed without exceeding the requested length.
 - [ ] Revision records contain real before/after differences; unaffected text remains unchanged unless the task authorizes rewriting.
 - [ ] Parallel variants preserve numbers, citations, claim IDs, qualifiers, and scientific meaning; language-specific fields contain the correct variant.
 - [ ] Formal Chinese uses impersonal academic voice and full-width punctuation; abbreviations are defined at first use.

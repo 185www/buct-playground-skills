@@ -488,17 +488,32 @@ def evidence_check(evidence: dict[str, Any], records: list[dict[str, Any]]) -> d
         out["quote_check"] = "not_checked"
         return out
     normalized_quote = re.sub(r"\s+", " ", quote).strip()
+    raw_selected_ids = evidence.get("record_ids") or []
+    selected_ids = (set(raw_selected_ids) if isinstance(raw_selected_ids, list) and
+                    all(isinstance(x, str) for x in raw_selected_ids) else set())
+    selected_records = [rec for rec in records if rec["record_id"] in selected_ids]
     haystacks = []
     if source:
         path = Path(source)
-        if path.exists() and path.suffix.casefold() in {".txt", ".md", ".json", ".bib", ".ris", ".xml"}:
+        source_is_library = False
+        if selected_ids:
+            for rec in records:
+                try:
+                    if path.resolve() == Path(rec.get("source_file", "")).resolve():
+                        source_is_library = True
+                        break
+                except OSError:
+                    continue
+        if (path.exists() and not source_is_library and
+                path.suffix.casefold() in {".txt", ".md", ".json", ".bib", ".ris", ".xml"}):
             try:
                 haystacks.append(read_text(path))
             except (OSError, ValueError):
                 pass
-    for rec in records:
-        if rec["record_id"] in evidence.get("record_ids", []):
-            haystacks.extend([rec.get("abstract", ""), json.dumps(rec.get("raw_fields", {}), ensure_ascii=False)])
+    # A multi-record library is not one undifferentiated evidence blob: when
+    # record IDs are declared, only those records may satisfy the quotation.
+    for rec in selected_records:
+        haystacks.extend([rec.get("abstract", ""), json.dumps(rec.get("raw_fields", {}), ensure_ascii=False)])
     if not haystacks:
         out["quote_check"] = "source_not_machine_readable"
     elif any(normalized_quote in re.sub(r"\s+", " ", h) for h in haystacks):
@@ -955,15 +970,29 @@ def command_apply(args: argparse.Namespace) -> int:
             warnings.append("Ambiguous citation review left unapplied; use citation_id or set apply_to_all explicitly: " + anchor[:100])
             continue
         for citation in matched:
-            evidence = evidence_check(review.get("evidence", {}), records)
+            raw_evidence = review.get("evidence", {})
+            supplied_record_ids = raw_evidence.get("record_ids") if isinstance(raw_evidence, dict) else None
+            evidence = evidence_check(raw_evidence, records)
             verdict = review.get("verdict", "")
             rationale = review.get("rationale", "")
+            cited_record_ids = {rid for wid in citation["work_ids"]
+                                for rid in works_by_id[wid].get("source_record_ids", [])}
+            binding_valid = True
+            if supplied_record_ids:
+                binding_valid = (isinstance(supplied_record_ids, list) and
+                                 all(isinstance(x, str) for x in supplied_record_ids) and
+                                 set(supplied_record_ids).issubset(cited_record_ids))
+            evidence["binding_check"] = ("bound_to_cited_work" if supplied_record_ids and binding_valid else
+                                          "invalid_binding" if supplied_record_ids else "not_explicitly_bound")
+            if not binding_valid:
+                errors.append(f"Citation review for {citation['citation_id']} evidence does not bind exclusively to the cited work's source records")
             citation["evidence"] = evidence
             citation["review_rationale"] = rationale
             if (verdict not in {"supports", "partially_supports", "contradicts", "not_relevant", "uncertain"}
-                    or not rationale or not substantive_evidence(evidence)):
+                    or not rationale or not substantive_evidence(evidence) or not binding_valid
+                    or evidence.get("quote_check") == "quote_not_found"):
                 citation["semantic_status"] = "not_semantically_reviewed"
-                warnings.append(f"Citation review for {citation['citation_id']} lacks a valid verdict, rationale, or substantive evidence")
+                warnings.append(f"Citation review for {citation['citation_id']} lacks a valid verdict, rationale, substantive evidence, or cited-record binding")
             else:
                 citation["semantic_status"] = verdict
             if evidence.get("quote_check") == "quote_not_found":

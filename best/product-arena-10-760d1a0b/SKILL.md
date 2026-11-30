@@ -272,6 +272,45 @@ relation is scientifically correct: it does not parse PDF/XML/material files,
 extract or align entities, render, or validate dynamic result contracts. Those
 checks remain mandatory in the document-led workflow.
 
+### Explain each executed result without expanding its claim
+
+After the final successful helper promotion above (or after ordinary fallback
+traversal), write `/app/output/query-explanations.json` as an array with one
+entry per executed query: `query_id`, `answer`, `basis_relation_ids`, and
+`limitation`. This is a compact interpretation layer, not another query
+execution.
+
+- Answer the actual question in one or two sentences. Use only entities and
+  relations in that query's result subgraph; `basis_relation_ids` lists the
+  matched relation IDs supporting each relational claim and must be a subset of
+  `matched_relation_ids`. Preserve each relation's direction, source,
+  conditions, polarity, and claim origin. Entity co-occurrence or an
+  entity-only anchor is not support for a relation.
+- For paired cross-paper queries, state each paper's result separately with its
+  own relation IDs before any comparison. Never pool samples, conditions, or
+  numerical results, and do not infer statistical significance, superiority,
+  or causality merely from different values. State conflicting source claims
+  rather than silently choosing one.
+- If no relation/path matches, make `answer` say that the **bounded graph query
+  returned no match**, name the relevant direction/source/predicate filters,
+  and use an empty `basis_relation_ids`. In `limitation`, state that graph
+  absence is not evidence of scientific absence. Do not label it
+  `not_reported`: that label requires independent inspection of the
+  source/ledger, with inspected paragraph IDs; a no-match result alone also is
+  not a conflict.
+- Otherwise use `limitation` for unresolved identity, source conflict,
+  incomplete coverage, or `none_identified` only when the final source audit
+  found none.
+
+Keep `queries.json` and its helper-verified result records unchanged. Add the
+same array to `result.json` only under a declared `query_explanations` field or
+when additional properties are allowed; never add a convenience field to a
+closed schema. In that closed case, retain the JSON artifact, put any concise
+synthesis in an already declared answer field, and list the artifact in
+`artifacts` when available. Write `result.json` last. The helper does not
+validate these explanations, so audit every answer against its basis relations
+and original evidence.
+
 ## Final audit and failure handling
 
 Write `/app/output/result.json` again after checking:
@@ -288,9 +327,12 @@ Write `/app/output/result.json` again after checking:
   excluded rows have concrete reasons;
 - at least three directed queries were actually executed against the reloaded
   graph, cover both sources, and include result subgraphs and evidence;
-- `graph.json`, `queries.json`, `source-ledger.json`, and `result.json` agree,
-  and `artifacts` lists their actual `/app/output` paths when that field is
-  available.
+- `query-explanations.json` has exactly one entry per executed query, every
+  relational claim is supported by its listed basis relations, and an empty
+  match is not mislabeled `not_reported`;
+- `graph.json`, `queries.json`, `source-ledger.json`,
+  `query-explanations.json`, and `result.json` agree, and `artifacts` lists
+  their actual `/app/output` paths when that field is available.
 
 Recheck all comparative, negated, and numerical relations against their own
 passages, plus at least one ordinary relation from each paper. If the contract
@@ -314,6 +356,7 @@ Invocation: “Use this Skill to read the actual case and both papers, build the
 evidence graph, execute at least three directed queries, and save the requested
 outputs under `/app/output`.”
 
-Illustrative output files: `result.json`, `graph.json`, `queries.json`, and
-`source-ledger.json`. Their scientific contents and status must come from the
-current run; this example is not a prepared case answer or an official result.
+Illustrative output files: `result.json`, `graph.json`, `queries.json`,
+`query-explanations.json`, and `source-ledger.json`. Their scientific contents
+and status must come from the current run; this example is not a prepared case
+answer or an official result.

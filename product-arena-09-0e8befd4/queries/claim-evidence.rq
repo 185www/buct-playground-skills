@@ -1,0 +1,63 @@
+# Read-only SPARQL 1.1 review view for the workbench's four-graph TriG export.
+# One row per claim/evidence pair; OPTIONAL keeps scoped not_reported claims visible.
+# JSON-valued cells preserve structured numerics, locations, identifiers and author order.
+PREFIX np: <http://www.nanopub.org/nschema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX ex: <https://example.org/nanopub-evidence#>
+
+SELECT ?nanopub ?statement ?predicateCode ?supportStatus
+       ?numericBindingsJson ?semanticReviewJson
+       ?evidence ?evidenceRole ?quote ?quoteSha256
+       ?source ?sourceSha256 ?sourceTitle ?sourceYear ?doi
+       ?pdfPagesJson ?bboxJson ?unitIdsJson ?locationsJson
+       ?absenceScope ?searchTrailJson
+WHERE {
+  GRAPH ?head {
+    ?nanopub a np:Nanopublication ;
+      np:hasAssertion ?assertion ;
+      np:hasProvenance ?provenance ;
+      np:hasPublicationInfo ?pubinfo .
+  }
+  GRAPH ?assertion {
+    ?statementNode a ex:AtomicClaim ;
+      dcterms:description ?statement ;
+      ex:numericBindingsJson ?numericBindingsJson ;
+      ex:semanticReviewJson ?semanticReviewJson ;
+      rdf:predicate ?predicate .
+    ?predicate ex:predicateCode ?predicateCode .
+  }
+  GRAPH ?pubinfo {
+    ?nanopub ex:supportStatus ?supportStatus .
+  }
+  OPTIONAL {
+    GRAPH ?provenance {
+      ?assertion prov:wasDerivedFrom ?evidence .
+      ?evidence a ex:EvidenceFragment ;
+        ex:evidenceRole ?evidenceRole ;
+        prov:value ?quote ;
+        dcterms:identifier ?quoteSha256 ;
+        prov:wasDerivedFrom ?source ;
+        ex:sourceSha256 ?sourceSha256 ;
+        ex:unitIds ?unitIdsJson ;
+        ex:locations ?locationsJson .
+      OPTIONAL { ?evidence ex:pdfPages ?pdfPagesJson . }
+      OPTIONAL { ?evidence ex:bbox ?bboxJson . }
+    }
+    GRAPH ?pubinfo {
+      OPTIONAL { ?source dcterms:title ?sourceTitle . }
+      OPTIONAL { ?source dcterms:issued ?sourceYear . }
+      OPTIONAL { ?source ex:doi ?doi . }
+    }
+  }
+  OPTIONAL {
+    GRAPH ?provenance {
+      ?assertion prov:wasGeneratedBy ?absenceSearch .
+      ?absenceSearch a ex:ScopedAbsenceSearch ;
+        ex:absenceScope ?absenceScope ;
+        ex:searchTrail ?searchTrailJson .
+    }
+  }
+}
+ORDER BY ?nanopub ?evidence ?evidenceRole
