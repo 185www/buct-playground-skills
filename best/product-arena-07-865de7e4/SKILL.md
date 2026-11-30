@@ -22,7 +22,7 @@ Use this Skill when the task requires an editable LaTeX deliverable that must co
 
 ## Resources and dependencies
 
-- Helper: `/skills/weekly-skill/scripts/latex_workbench.py` version 1.1.0 (Python 3.10+, standard library only).
+- Helper: `/skills/weekly-skill/scripts/latex_workbench.py` version 1.1.1 (Python 3.10+, standard library only).
 - Repair procedures: `/skills/weekly-skill/references/repair-guide.md`.
 - Output fields and example: `/skills/weekly-skill/references/output-contract.md`.
 - Required tools: `latexmk`, the requested TeX engine (`pdflatex`, `xelatex`, or `lualatex`), and project-required bibliography tools. `kpsewhich`, `pdfinfo`, `pdftoppm`, and `pdftotext` support dependency and render checks; `fc-scan` is optional.
@@ -49,7 +49,7 @@ python "$S/scripts/latex_workbench.py" configure \
   --work /app/work --output /app/output --main path/to/main.tex --engine xelatex
 ```
 
-Paths are relative to `/app/work/project`. Use `configure` after creating a new main file as well. Initialization honors explicit main-file fields and compile instructions in `case.json`/`task.md` before filename scoring; conflicting or unresolved hints require an explicit choice. Engine magic comments are read only from the selected root, and package heuristics only from its reachable sources. CTEX alone does not imply XeLaTeX. Treat `engine_detection` as evidence, not a substitute for the task: multiple conflicting engine mentions or an ambiguous Unicode-engine fallback require an explicit, task-justified choice.
+Paths are relative to `/app/work/project`. Use `configure` after creating a new main file as well. Initialization honors explicit main-file fields and compile instructions in `case.json`/`task.md` before filename scoring; conflicting or unresolved hints require an explicit choice. Engine magic comments are read only from the selected root, and package heuristics only from its reachable sources. Reachable-source inspection accepts both `\input{file}` and TeX's unbraced `\input file` form. CTEX alone does not imply XeLaTeX. Treat `engine_detection` as evidence, not a substitute for the task: multiple conflicting engine mentions or an ambiguous Unicode-engine fallback require an explicit, task-justified choice.
 
 ### 2. Establish requirements and evidence before editing
 

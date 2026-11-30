@@ -90,7 +90,7 @@ Use a small valid synthetic case to test initialization, quote resolution, contr
 - removal of `semantic_review`;
 - reversed group direction or negation;
 - a missing independent coverage item;
-- a missing original contract field or non-JSON `NaN`/infinity;
+- a missing original contract field, a malformed `$use` object with extra keys, or non-JSON `NaN`/infinity (including float overflow such as `1e9999`);
 - high confidence attached to an inferred claim;
 - an unsupported `not_reported` statement or one with no scoped-search provenance;
 - TriG without a linked Head graph, with a literal instead of an IRI predicate, with disconnected provenance/publication-info, with lost control-character escaping, or with colliding sanitized claim identifiers.

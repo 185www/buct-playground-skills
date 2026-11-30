@@ -14,7 +14,7 @@ This Skill does **not** supply official-case answers, claim global literature co
 ## Runtime and resources
 
 - Skill root: `S=/skills/weekly-skill`; resolve resources from `S`, never from the caller's current directory.
-- Core script: `$S/scripts/evidence_workbench.py`, version 1.0.0; Python 3.10+ standard library only.
+- Core script: `$S/scripts/evidence_workbench.py`, version 1.0.1; Python 3.10+ standard library only.
 - PDF text extraction uses the declared preinstalled `pdftotext`. Use the declared PDF render/OCR tools for scanned or failed text extraction. Do not assume a text sidecar exists.
 - Core operation needs no network, package installation, personal files, or writes inside the Skill directory. External retrieval is optional only when the case permits it and a retrieval tool is available.
 - Read the schema and method as needed: `$S/references/draft-schema.md`, `$S/references/method.md`, `$S/references/checklist.md`. A deliberately synthetic invocation is in `$S/references/minimal-example.md`.

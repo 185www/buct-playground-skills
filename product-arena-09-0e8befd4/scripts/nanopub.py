@@ -13,6 +13,7 @@ import decimal
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import quote as uri_quote
 
-VERSION = "1.2.0-local"
+VERSION = "1.2.1-local"
 RUN_BUDGET_SECONDS = 840  # 900-second harness budget minus a 60-second final-build reserve.
 PREDICATES = {
     "has_value", "compared_with", "no_significant_difference", "increases",
@@ -81,8 +82,14 @@ def read_json(path: Path, default: Any = None) -> Any:
     def reject_constant(value: str) -> Any:
         raise ValueError(f"non-finite/non-JSON number {value}")
 
+    def parse_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"non-finite number after JSON parsing (numeric overflow): {value}")
+        return number
+
     try:
-        return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant, parse_float=parse_float)
     except (json.JSONDecodeError, UnicodeError, ValueError) as exc:
         raise WorkbenchError(f"Invalid UTF-8 JSON in {path}: {exc}") from exc
 
@@ -1170,6 +1177,13 @@ def resolve_placeholders(value: Any, context: dict[str, Any], errors: list[str] 
             raise WorkbenchError(message)
         errors.append(message)
         return None
+    if isinstance(value, dict) and "$use" in value:
+        message = f"{path}: malformed $use placeholder; use exactly {{'$use': name}} or {{'$use': claim_id, 'field': field}} as the entire object"
+        if errors is None:
+            raise WorkbenchError(message)
+        errors.append(message)
+        # Keep the malformed object inspectable while failing this build closed.
+        return {key: resolve_placeholders(child, context, errors, f"{path}.{key}") for key, child in value.items()}
     if isinstance(value, dict):
         return {key: resolve_placeholders(child, context, errors, f"{path}.{key}") for key, child in value.items()}
     if isinstance(value, list):

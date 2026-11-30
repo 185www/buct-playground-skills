@@ -121,7 +121,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$S/scripts/paperparse.py" finalize \
   --answers /app/work/answers.json
 ```
 
-`finalize` 会保护自动字段、检查嵌套契约字段、核对 `quote` 是否属于所引块/表单元格/公式行，并保留增量修改记录。损坏、缺失、`fields` 非对象或值违反当前契约类型的补丁会在写入前报错，不覆盖最后一份有效结果。验证通过后仍须由 Agent 判断语义正确性；检查器不能证明答案覆盖了全部问题。
+`finalize` 会保护自动字段，对 JSON Schema、`fields` 列表/映射和契约列表一致地检查嵌套字段及补丁值类型，核对 `quote` 是否属于所引块/表单元格/公式行，并保留增量修改记录。损坏、缺失、`fields` 非对象或值违反当前契约类型的补丁会在写入前报错，不覆盖最后一份有效结果。验证通过后仍须由 Agent 判断语义正确性；检查器不能证明答案覆盖了全部问题。
 
 ### 6. 最后检查
 

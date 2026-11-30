@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from xml.etree import ElementTree as ET
 
-VERSION = "1.1.0"
+VERSION = "1.1.0.post3"
 AUTO_KEYS = {
     "documents", "document", "pages", "blocks", "sections", "tables", "figures",
     "formulas", "references", "headers_footers", "footnotes", "cross_page_links", "full_text",
@@ -1553,13 +1553,29 @@ def nested_contract_missing(spec: Any, value: Any, path: str) -> list[str]:
 
 
 def contract_properties(spec: Any) -> dict[str, Any]:
+    """Return field schemas for JSON Schema, fields containers and contract lists."""
+    if isinstance(spec, list):
+        result: dict[str, Any] = {}
+        for item in spec:
+            if isinstance(item, dict) and item.get("name"):
+                result[str(item["name"])] = item
+            elif isinstance(item, str):
+                result[item] = {}
+        return result
     if not isinstance(spec, dict):
         return {}
-    result: dict[str, Any] = {}
+    result = {}
     if isinstance(spec.get("allOf"), list):
         for part in spec["allOf"]:
             result.update(contract_properties(part))
-    result.update(spec.get("properties", {}))
+    if "properties" in spec or spec.get("type") == "object" or "allOf" in spec:
+        result.update(spec.get("properties", {}))
+        return result
+    fields = spec.get("fields")
+    if isinstance(fields, dict):
+        result.update(fields)
+    elif isinstance(fields, list):
+        result.update(contract_properties(fields))
     return result
 
 
@@ -1607,10 +1623,9 @@ def validate_result(result: dict[str, Any], documents: list[dict[str, Any]], cas
     lines_by_id = {(d["source_id"], l["id"]): l for d in documents for p in d.get("pages", []) for l in p.get("lines", [])}
     missing = sorted(expected-actual)
     contract = case.get("output_contract", {})
-    if isinstance(contract, dict):
-        for key, spec in contract_properties(contract).items():
-            if key not in AUTO_KEYS and key in result:
-                missing.extend(nested_contract_missing(spec, result[key], key))
+    for key, spec in contract_properties(contract).items():
+        if key not in AUTO_KEYS and key in result:
+            missing.extend(nested_contract_missing(spec, result[key], key))
     findings = [{"type": "missing_contract_field", "field": k} for k in missing]
     evidence_count = 0
     bad_evidence = []

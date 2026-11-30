@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 TEXT_SUFFIXES = {".tex", ".bib", ".sty", ".cls", ".bst", ".bbx", ".cbx", ".lbx", ".cfg", ".def", ".md", ".txt", ".rnw", ".rtex"}
 SKIP_DIRS = {".git", ".svn", ".hg", "node_modules", "__pycache__", ".venv", "venv"}
 VERSION_CACHE: dict[tuple[str, tuple[str, ...]], str] = {}
@@ -408,6 +408,9 @@ def reachable_sources(project: Path, main: str | None) -> list[Path]:
         seen.add(path)
         text = strip_comments(read_text(path))
         references = [(match.group(1), "input") for match in re.finditer(r"\\(?:input|include|subfile)\s*\{([^}]+)\}", text)]
+        # TeX also accepts the common unbraced form: \input path/to/file.
+        # Keep it separate from the braced expression to avoid duplicate work.
+        references.extend((match.group(1), "input") for match in re.finditer(r"\\input\s+(?!\{)([^\s{}]+)", text))
         references.extend((match.group(1) + match.group(2), "input") for match in re.finditer(r"\\(?:import|subimport)\s*\{([^}]+)\}\s*\{([^}]+)\}", text))
         references.extend((item.strip(), "package") for match in re.finditer(r"\\(?:usepackage|RequirePackage)\s*(?:\[[^]]*\])?\s*\{([^}]+)\}", text) for item in match.group(1).split(","))
         references.extend((match.group(1), "class") for match in re.finditer(r"\\documentclass\s*(?:\[[^]]*\])?\s*\{([^}]+)\}", text))
@@ -432,6 +435,7 @@ def dependency_inventory(project: Path, main: str | None = None) -> list[dict[st
     issues = []
     patterns = [
         ("input", re.compile(r"\\(?:input|include|subfile)\s*\{([^}]+)\}")),
+        ("input", re.compile(r"\\input\s+(?!\{)([^\s{}]+)")),
         ("bibliography", re.compile(r"\\(?:bibliography|addbibresource)\s*(?:\[[^]]*\])?\s*\{([^}]+)\}")),
         ("graphics", re.compile(r"\\includegraphics\s*(?:\[[^]]*\])?\s*\{([^}]+)\}")),
         ("package", re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[[^]]*\])?\s*\{([^}]+)\}")),

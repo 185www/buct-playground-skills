@@ -56,7 +56,7 @@ def valid_doi(value: Any) -> bool:
 
 
 def canonical_type(value: Any) -> str:
-    raw = clean(value).casefold().replace("_", "-")
+    raw = re.sub(r"[\s_]+", "-", clean(value).casefold())
     if not raw:
         return "unknown"
     mappings = {
@@ -64,7 +64,7 @@ def canonical_type(value: Any) -> str:
         "article-journal": "article", "17": "article", "book": "book", "6": "book",
         "chap": "chapter", "book-section": "chapter", "chapter": "chapter", "5": "chapter",
         "conf": "conference", "cpaper": "conference", "inproceedings": "conference",
-        "paper-conference": "conference", "10": "conference", "thes": "thesis",
+        "paper-conference": "conference", "conference-paper": "conference", "10": "conference", "thes": "thesis",
         "thesis": "thesis", "dissertation": "thesis", "27": "thesis",
         "rprt": "report", "report": "report", "32": "report", "elec": "web",
         "web-page": "web", "web": "web", "online": "web", "preprint": "preprint",
@@ -151,8 +151,57 @@ def canonical_record(fields: dict[str, Any], source: str, index: int,
     return record
 
 
+def _bibtex_atom(text: str, position: int, context: str) -> tuple[tuple[bool, str], int]:
+    """Read one braced, quoted, numeric, or macro atom without resolving it."""
+    p = position
+    while p < len(text) and text[p].isspace():
+        p += 1
+    if p >= len(text) or text[p] in ",#":
+        raise ValueError(f"Missing value in BibTeX field {context}")
+    if text[p] == "{":
+        value_start, p, level = p + 1, p + 1, 1
+        while p < len(text) and level:
+            if text[p] == "{" and text[p - 1] != "\\":
+                level += 1
+            elif text[p] == "}" and text[p - 1] != "\\":
+                level -= 1
+            p += 1
+        if level != 0:
+            raise ValueError(f"Unclosed brace in BibTeX field {context}")
+        return (True, text[value_start:p - 1]), p
+    if text[p] == '"':
+        value_start, p = p + 1, p + 1
+        while p < len(text):
+            if text[p] == '"' and text[p - 1] != "\\":
+                break
+            p += 1
+        if p >= len(text) or text[p] != '"':
+            raise ValueError(f"Unclosed quote in BibTeX field {context}")
+        return (True, text[value_start:p]), p + 1
+    value_start = p
+    while p < len(text) and not text[p].isspace() and text[p] not in ",#":
+        p += 1
+    value = text[value_start:p]
+    if not value:
+        raise ValueError(f"Missing value in BibTeX field {context}")
+    # Bare numbers are literals; other bare values may be case-insensitive macros.
+    return (value.isdigit(), value), p
+
+
+def _bibtex_value(text: str, position: int, context: str) -> tuple[list[tuple[bool, str]], int]:
+    parts, p = [], position
+    while True:
+        atom, p = _bibtex_atom(text, p, context)
+        parts.append(atom)
+        while p < len(text) and text[p].isspace():
+            p += 1
+        if p >= len(text) or text[p] != "#":
+            return parts, p
+        p += 1
+
+
 def parse_bibtex(text: str, source: str) -> list[dict[str, Any]]:
-    records, i, n = [], 0, len(text)
+    records, pending, strings, i, n = [], [], {}, 0, len(text)
     while i < n:
         at = text.find("@", i)
         if at < 0:
@@ -185,7 +234,17 @@ def parse_bibtex(text: str, source: str) -> list[dict[str, Any]]:
             raise ValueError(f"Unclosed BibTeX entry beginning at character {at}")
         body = text[start:pos - 1]
         i = pos
-        if kind in {"comment", "preamble", "string"} or not body:
+        if kind in {"comment", "preamble"} or not body:
+            continue
+        if kind == "string":
+            definition = re.match(r"\s*([^=\s]+)\s*=\s*(.*)$", body, re.S)
+            if not definition:
+                raise ValueError(f"Malformed BibTeX @string at character {at}")
+            name, expression = definition.group(1), definition.group(2)
+            value, end = _bibtex_value(expression, 0, name)
+            if expression[end:].strip(" \t\r\n,"):
+                raise ValueError(f"Malformed BibTeX @string value for {name}")
+            strings[name.casefold()] = value
             continue
         comma = body.find(",")
         if comma < 0:
@@ -202,35 +261,26 @@ def parse_bibtex(text: str, source: str) -> list[dict[str, Any]]:
                 raise ValueError(f"Malformed BibTeX near field {fields_text[p:p + 40]!r} in {key}")
             name = name_match.group(1)
             p += name_match.end()
-            if p >= len(fields_text) or fields_text[p] in ",\n":
-                raise ValueError(f"Missing value in BibTeX field {name} of {key}")
-            if fields_text[p] == "{":
-                value_start, p, level = p + 1, p + 1, 1
-                while p < len(fields_text) and level:
-                    if fields_text[p] == "{" and (p == 0 or fields_text[p - 1] != "\\"):
-                        level += 1
-                    elif fields_text[p] == "}" and (p == 0 or fields_text[p - 1] != "\\"):
-                        level -= 1
-                    p += 1
-                if level != 0:
-                    raise ValueError(f"Unclosed brace in BibTeX field {name} of {key}")
-                value = fields_text[value_start:p - 1]
-            elif fields_text[p] == '"':
-                value_start, p = p + 1, p + 1
-                while p < len(fields_text):
-                    if fields_text[p] == '"' and fields_text[p - 1] != "\\":
-                        break
-                    p += 1
-                if p >= len(fields_text) or fields_text[p] != '"':
-                    raise ValueError(f"Unclosed quote in BibTeX field {name} of {key}")
-                value = fields_text[value_start:p]
-                p += 1
+            value, p = _bibtex_value(fields_text, p, f"{name} of {key}")
+            fields[name] = value
+        pending.append((key, fields, kind))
+
+    def resolve(parts: list[tuple[bool, str]], stack: tuple[str, ...] = ()) -> str:
+        values = []
+        for literal, value in parts:
+            macro = value.casefold()
+            if literal or macro not in strings:
+                values.append(value)
+            elif macro in stack:
+                raise ValueError("Cyclic BibTeX @string: " + " -> ".join(stack + (macro,)))
             else:
-                value_start = p
-                while p < len(fields_text) and fields_text[p] not in ",\n":
-                    p += 1
-                value = fields_text[value_start:p]
-            fields[name] = clean(value)
+                values.append(resolve(strings[macro], stack + (macro,)))
+        # Clean only after the outermost concatenation; nested cleaning would
+        # discard meaningful boundary spaces supplied by a macro.
+        return "".join(values)
+
+    for key, raw_fields, kind in pending:
+        fields = {name: clean(resolve(value)) for name, value in raw_fields.items()}
         fields.setdefault("type", kind)
         records.append(canonical_record(fields, source, len(records) + 1, key))
     return records
@@ -280,7 +330,8 @@ def parse_tagged(text: str, source: str) -> list[dict[str, Any]]:
         if percent:
             code = {"0": "TY", "A": "AU", "D": "PY", "T": "TI", "J": "JO",
                     "V": "VL", "N": "IS", "P": "OP", "R": "DO", "U": "UR",
-                    "X": "AB", "K": "KW", "I": "PB"}.get(percent.group(1))
+                    "X": "AB", "K": "KW", "I": "PB", "F": "ID"}.get(
+                        percent.group(1), "%" + percent.group(1))
             value = percent.group(2)
         elif tag:
             code, value = tag.group(1), tag.group(2)
@@ -293,12 +344,13 @@ def parse_tagged(text: str, source: str) -> list[dict[str, Any]]:
             continue
         if code:
             active = True
-            name = RIS_MAP.get(code)
-            if name:
-                if name in {"authors", "keywords"} and name in fields:
-                    fields[name] = str(fields[name]) + "; " + value.strip()
-                else:
-                    fields[name] = value.strip()
+            name = RIS_MAP.get(code) or "unmapped_" + code.lstrip("%")
+            if name in {"authors", "keywords"} and name in fields:
+                fields[name] = str(fields[name]) + "; " + value.strip()
+            elif name.startswith("unmapped_") and name in fields:
+                fields[name] = str(fields[name]) + "; " + value.strip()
+            else:
+                fields[name] = value.strip()
     flush()
     return records
 
@@ -316,17 +368,26 @@ def parse_endnote_xml(text: str, source: str) -> list[dict[str, Any]]:
         def first(name: str) -> str:
             nodes = descendants(name)
             return _xml_text(nodes[0]) if nodes else ""
+        # EndNote wraps visible author text in <style>; only primary <authors>
+        # contribute here, so editors/translators are not silently promoted.
+        primary_authors = []
+        for group in descendants("authors"):
+            for author in list(group):
+                if author.tag.split("}")[-1] == "author":
+                    primary_authors.append(_xml_text(author))
         fields = {
             "title": first("title"),
-            "authors": [_xml_text(x) for x in descendants("name")],
-            "year": first("year"), "container_title": first("full-title"),
+            "authors": primary_authors,
+            "year": first("year"),
+            "container_title": first("full-title") or first("secondary-title"),
             "volume": first("volume"), "issue": first("number"), "pages": first("pages"),
             "doi": first("electronic-resource-num"), "url": first("url"),
             "abstract": first("abstract"), "publisher": first("publisher"),
             "isbn": first("isbn"), "keywords": first("keyword"),
-            "type": first("ref-type"),
+            "type": first("ref-type"), "citation_key": first("label"),
         }
-        records.append(canonical_record(fields, source, len(records) + 1))
+        records.append(canonical_record(fields, source, len(records) + 1,
+                                        first("label")))
     return records
 
 

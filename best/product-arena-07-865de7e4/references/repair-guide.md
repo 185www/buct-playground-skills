@@ -39,6 +39,6 @@ Preserve negative, null, and unfavorable results. Do not upgrade preliminary evi
 ## Build and interpretation limits
 
 - `build.log` includes all `latexmk` passes; the final delivered `.engine.log` determines unresolved warnings. Earlier undefined citations can be transient. Use `rule_runs`/`passes_by_rule` to verify actual engine, BibTeX/Biber, and converter runs; never assume that three TeX passes are always sufficient or that a bibliography tool ran.
-- Static reference and dependency checks cover common brace-based commands, not arbitrary TeX macros. After a verified clean build, unmatched static-only findings are retained as warnings rather than used as false proof of failure.
+- Static reference and dependency checks cover common brace-based commands and unbraced `\input file`, not arbitrary TeX macros, quoted filenames with spaces, or every TeX input form. After a verified clean build, unmatched static-only findings are retained as warnings rather than used as false proof of failure.
 - `rebuild.sh` records the selected engine and command but does not claim byte-identical PDFs across different TeX distributions, package/font versions, timestamps, or locales.
 - Project `.latexmkrc` files and shell-escape-dependent packages can execute external commands. Inspect them before use; do not enable shell escape or run downloaded installation scripts merely to force completion.

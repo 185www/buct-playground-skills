@@ -98,7 +98,7 @@ Create `/app/work/result-draft.json` with the original contract fields. Answer e
 }
 ```
 
-A single claim field can be reused with `{"$use":"C001","field":"statement"}`. Adapt field names and nesting to the real contract; the example is not a replacement schema. Do not add runtime fields when a JSON Schema sets `additionalProperties: false` and does not define them. All JSON is strict: `NaN` and infinities are rejected, while mathematical integral values such as `1.0` satisfy JSON Schema `integer`. For plain field mappings, empty arrays/objects are not rejected merely because of their field names: `conflicts: []`, `gaps: []`, or even a legitimately empty answer list remain contract-valid, while the independent coverage checklist still governs task completeness. An explicitly nullable plain field may be null.
+A single claim field can be reused with `{"$use":"C001","field":"statement"}`. These two placeholder shapes must be the entire object; an object containing `$use` plus any other key is malformed and fails the build rather than leaking into an otherwise valid result. Adapt field names and nesting to the real contract; the example is not a replacement schema. Do not add runtime fields when a JSON Schema sets `additionalProperties: false` and does not define them. All JSON is strict: `NaN`, infinities and floating-point overflow such as `1e9999` becoming infinity are rejected, while mathematical integral values such as `1.0` satisfy JSON Schema `integer`. For plain field mappings, empty arrays/objects are not rejected merely because of their field names: `conflicts: []`, `gaps: []`, or even a legitimately empty answer list remain contract-valid, while the independent coverage checklist still governs task completeness. An explicitly nullable plain field may be null.
 
 ```bash
 python /skills/weekly-skill/scripts/nanopub.py build \
@@ -135,4 +135,4 @@ Before finishing:
 - `references/method.md`: atomicity, evidence minimality, table binding, provenance, conflict, de-duplication and audit criteria.
 - `references/synthetic-examples.md`: 20 synthetic decomposition examples and a reusable review question set.
 
-Maintenance: version 1.2.0-local; standard-library Python code, no network service and no undeclared personal files. Test changes with synthetic valid, malformed and deliberately mutated claim/evidence pairs before release. The local development suite uses RDFLib only as an independent TriG parser oracle; RDFLib is not a submitted runtime dependency.
+Maintenance: version 1.2.1-local; standard-library Python code, no network service and no undeclared personal files. Test changes with synthetic valid, malformed and deliberately mutated claim/evidence pairs before release. The local development suite uses RDFLib only as an independent TriG parser oracle; RDFLib is not a submitted runtime dependency.

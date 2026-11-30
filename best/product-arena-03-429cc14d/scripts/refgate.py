@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import copy
 import difflib
+import io
 import json
 import re
 import shutil
@@ -607,8 +608,39 @@ def apply_docx_superscript(root: ET.Element, ns: str) -> None:
             parent.insert(position + offset, new_run)
 
 
+def serialize_docx_xml(root: ET.Element, source_xml: bytes) -> bytes:
+    """Serialize Word XML without dropping declarations used by compatibility values."""
+    declarations: dict[str, str] = {}
+    for _, (prefix, uri) in ET.iterparse(io.BytesIO(source_xml), events=("start-ns",)):
+        declarations[prefix] = uri
+    ET.register_namespace("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main")
+    for prefix, uri in declarations.items():
+        if prefix not in {"xml", "xmlns"} and not re.fullmatch(r"ns\d+", prefix):
+            ET.register_namespace(prefix, uri)
+    provisional = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    declaration_end = provisional.find(b"?>") + 2 if provisional.startswith(b"<?xml") else 0
+    root_start = provisional.find(b"<", declaration_end)
+    root_end = provisional.find(b">", root_start)
+    if root_start < 0 or root_end < 0:
+        raise ValueError("Could not locate serialized DOCX root element")
+    root_tag = provisional[root_start:root_end]
+    # ElementTree omits declarations used only in values such as mc:Ignorable="w14".
+    # Add only declarations absent from its provisional root; used namespaces are
+    # already emitted automatically and must not be duplicated.
+    for prefix, uri in declarations.items():
+        if prefix in {"xml", "xmlns"}:
+            continue
+        if prefix:
+            pattern = rb"(?<![:\w])xmlns:" + re.escape(prefix.encode("utf-8")) + rb"\s*="
+            if not re.search(pattern, root_tag):
+                root.set(f"xmlns:{prefix}", uri)
+        elif not re.search(rb"(?<![:\w])xmlns\s*=", root_tag):
+            root.set("xmlns", uri)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
 def write_updated_docx(source: Path, new_text: str, destination: Path, superscript: bool = False) -> None:
-    root, paragraphs, old_texts, _ = docx_paragraphs(source)
+    root, paragraphs, old_texts, source_xml = docx_paragraphs(source)
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     new_texts = new_text.split("\n\n")
     matcher = difflib.SequenceMatcher(None, old_texts, new_texts, autojunk=False)
@@ -649,8 +681,7 @@ def write_updated_docx(source: Path, new_text: str, destination: Path, superscri
                     parent.insert(list(parent).index(anchor), make_new_paragraph(text, anchor, ns))
     if superscript:
         apply_docx_superscript(root, ns)
-    ET.register_namespace("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main")
-    xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    xml = serialize_docx_xml(root, source_xml)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(source) as zin, zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():

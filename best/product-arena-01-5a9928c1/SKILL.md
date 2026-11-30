@@ -68,7 +68,7 @@ For each sentence:
 - Use every `expected_terms` target whose source occurs. Keep one translation per sense unless the source itself changes meaning; document any justified sense distinction.
 - Keep every protected token unchanged and exactly once. Translate visible cross-reference text but not its protected tag attributes or reference number. Never manually reconstruct subscript, superscript, formula, or MathML content already hidden in a token. The apply validator also enforces legal nesting and source cross-sentence tag context; use `&lt;`/`&gt;` rather than adding raw `<`/`>` text.
 - Preserve numeric precision and units, equation/panel numbers, citation markers, negation scope, uncertainty verbs, and logical relations. Do not turn “suggest” into a confirmed result or “not significant” into “no effect.”
-- Add `note` only for a consequential decision or ambiguity; when the item contract requests `rationale`, `translation_basis`, or `basis`, this genuine note is reused instead of an empty placeholder. If genuinely impossible, set `translation` to `null`, `status` to `untranslated`, and give a specific `reason`. Use `needs_review` with a reason when a translation exists but requires confirmation.
+- Add `note` only for a consequential decision or ambiguity; when the item contract requests `rationale`, `translation_basis`, or `basis`, this genuine note is reused instead of an empty placeholder. Put the translation itself only in `translation`: projected aliases such as `target`, `translation_xml`, `xml_path`, and `locator` are derived deterministic fields, not alternate patch inputs. If genuinely impossible, set `translation` to `null`, `status` to `untranslated`, and give a specific `reason`. Use `needs_review` with a reason when a translation exists but requires confirmation.
 
 Apply each patch immediately:
 
@@ -98,15 +98,14 @@ For PDF input, verify page images when reading order, equations, tables, or OCR 
 
 ### 5. Satisfy unusual contract fields and finalize
 
-The workbench projects common output-contract fields automatically and validates declared types, including nullable arrays. It cannot infer an additional scientific question. If the actual case has unusual fields or asks questions beyond translation, write `/app/work/result_overrides.json` keyed by the exact contract names. Include minimal sufficient evidence locators and explicit uncertainty for every added answer. Missing required or answer/result/summary fields prevent `success`; they cannot be hidden by complete translation coverage. Overrides are only for task-specific fields: attempts to replace script-owned IDs, source/evidence arrays, translations, terminology, audit/coverage, changes, or computed status are rejected as errors, and the original deterministic values remain intact.
+The workbench projects common output-contract fields automatically and validates declared types, including nullable arrays. It cannot infer an additional scientific question. If the actual case has unusual fields or asks questions beyond translation, write `/app/work/result_overrides.json` keyed by the exact contract names. Include minimal sufficient evidence locators and explicit uncertainty for every added answer. Missing required or answer/result/summary fields prevent `success`; they cannot be hidden by complete translation coverage. Overrides are only for task-specific fields: attempts to replace script-owned IDs, source/evidence arrays, translations, terminology, audit/coverage, changes, computed status, or their projected aliases (for example `translation_units` and `alignment_records`) are rejected as errors, and the original deterministic values remain intact.
 
 ```bash
 python3 "$S/scripts/translation_workbench.py" finalize \
   --work "$W" --output "$O" --overrides "$W/result_overrides.json"
-python3 "$S/scripts/translation_workbench.py" audit --work "$W" --output "$O"
 ```
 
-The first command serializes outputs; the second returns nonzero for incomplete/error results. Inspect `result.json` rather than relying on the command's exit alone. Keep `status: partial` when required content is missing or errors remain, and identify exactly where a human can resume. Do not spend the final budget chasing low-value warnings while required sentences remain untranslated.
+`finalize` already performs the complete audit and rewrites every output; do not routinely run a second `audit` immediately afterward. Inspect `result.json` and `audit.json`, including `audit.passed`, rather than relying on the command's exit alone. Use the separate `audit` command only when its nonzero shell status is needed or after directly changing state without finalizing. Keep `status: partial` when required content is missing or errors remain, and identify exactly where a human can resume. Do not spend the final budget chasing low-value warnings while required sentences remain untranslated.
 
 ## Actual outputs
 
