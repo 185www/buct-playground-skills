@@ -56,7 +56,9 @@ The initial details file is an interface scaffold, not a result. Replace its emp
 
 Evidence entries require nonempty `claim`, `source_file`, `locator`, and `target`. Use a source excerpt short enough to be auditable but sufficient to preserve conditions, negation, units, and statistical meaning. For an unchanged compile-only project, evidence can be empty only with a real `review.evidence_empty_reason`.
 
-Set the three review booleans to `true` only after performing those checks. `task_requirements_checked` includes every requested edit and mandatory template field. `source_fidelity_checked` includes changed scientific content and citation/metadata correspondence. `rendered_output_checked` includes the actual current PDF, not merely the existence of a PDF file.
+For an authored manuscript, make `target` identify the delivered section and, where applicable, the figure, table, equation, or citation. A citation needs both supporting source content and a real bibliography key: `source_file`/`locator` should identify the material supporting the claim, while the target can name the delivered citation and entry. A `.bib` record alone supports only the metadata it actually reports; it is not evidence for the scientific claim. Missing support or metadata belongs in `uncertainties`/`limitations`, not in an invented evidence entry or bibliography record.
+
+Set the three review booleans to `true` only after performing those checks. `task_requirements_checked` includes every requested section and edit, required scholarly objects, and mandatory template fields. `source_fidelity_checked` includes changed scientific content, section/object correspondence, and citation/metadata correspondence. `rendered_output_checked` includes the actual current PDF, including the pages containing changed objects, not merely the existence of a PDF file. Use the existing outline and observed build/render evidence for this single review; no additional review field or artifact is required.
 
 Add all other original `output_contract` fields at the top level of `result-details.json`. Do not use the details file to overwrite deterministic artifact paths or build records.
 
@@ -66,7 +68,7 @@ Add all other original `output_contract` fields at the top level of `result-deta
 - `partial`: useful editable output exists, but a requirement, dependency, review, source mapping, or verification remains incomplete. Explain the exact limits.
 - `failed`: no usable requested result can be produced. Still retain readable sources and actual diagnostics when available. `failure` is accepted as an input alias.
 
-Other status strings, including `success`, are invalid and force `partial`. A nonblocking source limitation can accompany `complete`; a `"blocking": true` uncertainty prevents it. Do not mark known missing material as complete merely because the TeX engine exits zero.
+Other status strings, including `success`, are invalid and force `partial`. A nonblocking source limitation can accompany `complete`; a `"blocking": true` uncertainty prevents it. Do not mark known missing material as complete merely because the TeX engine exits zero. A compilable fragment or section skeleton does not satisfy a request for a complete manuscript.
 
 ## Contract interpretation
 
@@ -89,7 +91,9 @@ The Harbor runtime always requires `case_id`. It is therefore allowed and valida
 
 `environment.json` records available TeX/bibliography versions, the environment actually passed to the build, and dependency declarations/paths. Recorder `INPUT` entries are resolved relative to that file's `PWD`; `dependencies.project_inputs` contains those resolved project inputs, while `project_files` hashes every final project file so bibliography databases and other assets not listed by the engine recorder remain covered. These are measurements of the current run, not claims about another machine.
 
-`rebuild.sh` starts from `manuscript/` and writes to `rebuild/` under the output directory. To test delivery completeness, run it after `finalize` and compare the resulting main PDF's page count and extracted text with the delivered PDF. Unless `SOURCE_DATE_EPOCH` and all dependencies are controlled, do not claim byte-for-byte identity.
+`rebuild.sh` starts from `manuscript/` and writes to `rebuild/` under the output directory. To test delivery completeness, run it after `finalize` and compare the resulting main PDF's page count and extracted text with the delivered PDF. Unless `SOURCE_DATE_EPOCH` and all dependencies are controlled, do not claim byte-for-byte identity. After this optional comparison, the generated `rebuild/` scratch may be removed; retain `manuscript/`, the current PDF, `build-history/`, and the recorded result.
+
+Normal helper builds already use an external fresh directory. Keep any scratch created by separate diagnostic commands out of `manuscript/`, but do not discard supplied source inputs based only on extensions such as `.bbl`, `.ind`, `.gls`, or `.toc`. Clean auxiliary-file handling is a delivery hygiene practice, not an additional validation gate.
 
 `audit.json` states its own scope. Passing structural checks does not prove that a formula, numerical value, citation, or scientific claim is correct; those judgments must remain grounded in the agent's recorded source review.
 

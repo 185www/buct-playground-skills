@@ -1548,8 +1548,7 @@ def bilingual_markdown(default: dict[str, Any]) -> str:
 
 PROTECTED_OVERRIDE_NAMES = {
     "case_id", "caseid", "input_id", "status", "run_status",
-    "paragraphs", "sentences", "translation", "translations", "translation_units", "translationunits",
-    "alignment", "alignments", "alignment_records", "alignmentrecords", "segments", "bilingual",
+    "paragraphs", "sentences", "translations", "alignment", "alignments", "segments", "bilingual",
     "terminology", "glossary", "terms", "sources", "source_files", "provenance",
     "uncertainty", "needs_human_review", "review_queue", "issues", "warnings",
     "audit", "coverage", "validation", "change_records", "changes", "history", "output_files", "artifacts",
@@ -1561,8 +1560,6 @@ def safe_result_overrides(overrides: dict[str, Any]) -> tuple[dict[str, Any], li
     safe: dict[str, Any] = {}
     issues: list[dict[str, Any]] = []
     for name, value in overrides.items():
-        # Include known aliases for the same deterministic arrays without
-        # reclassifying every task-specific name containing "translation".
         if str(name).casefold() not in PROTECTED_OVERRIDE_NAMES:
             safe[name] = value
             continue
@@ -1732,16 +1729,7 @@ def command_apply(args: argparse.Namespace) -> int:
             continue
         target = entry.get("translation")
         standard_item_fields = {"sentence_id", "translation", "status", "reason", "note"}
-        deterministic_item_fields = {
-            "case_id", "sentence_index", "paragraph_id", "source_path", "page", "pages",
-            "source", "source_text", "kind", "section", "token_keys",
-            "translation_text", "translation_tokenized", "issue_ids", "updated_at",
-            # Aliases projected by adapt_record must not bypass the same protection.
-            "id", "segment_id", "original", "original_text", "english", "en", "text",
-            "source_markup", "source_xml", "target", "target_text", "chinese", "zh",
-            "translated_text", "target_plain", "translation_plain", "translation_xml",
-            "target_markup", "xpath", "xml_path", "locator", "location",
-        }
+        deterministic_item_fields = {"case_id", "sentence_index", "paragraph_id", "source_path", "page", "pages", "source", "source_text", "kind", "section", "token_keys", "translation_text", "translation_tokenized", "issue_ids", "updated_at"}
         contract_fields = {
             str(key): value for key, value in entry.items()
             if key not in standard_item_fields and key not in deterministic_item_fields and "sha256" not in str(key).casefold()

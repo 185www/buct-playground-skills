@@ -10,6 +10,21 @@ Use `build_report.json` for a compact diagnosis and consult targeted line ranges
 4. Rebuild after a coherent patch. Do not repeat a failed strategy more than twice without new evidence.
 5. After compilation, resolve remaining undefined references/citations and substantive layout warnings, then inspect the rendered PDF.
 
+## Complete-manuscript writing and correspondence
+
+When the task asks for a document rather than only a repair, deliver a complete root `.tex` project with the requested sections written in full. A collection of fragments, empty `\section` headings, or a polished opening followed by placeholders is not a finished manuscript. Follow the supplied template and requested structure; not every document needs the same conventional sections or every kind of scholarly object.
+
+Use the Skill's short internal outline while drafting and the existing source/render review afterward. It should answer only the relevant correspondences:
+
+- **Section:** its actual prose addresses the requested point and is supported by the identified source, with any material gap stated honestly.
+- **Figure/table:** the intended asset or values appear in the intended section, with an appropriate caption; prose references resolve to that object rather than to a stale manually typed number.
+- **Equation:** notation, conditions, and discussion agree with the source and surrounding section; labels and `\eqref`/`\ref` connect the intended equation and prose.
+- **Citation/reference:** the claim has source support and the citation key resolves to a real supplied or fully source-supported entry. The bibliography command and style remain those required by the template.
+
+For a citation, preserve both links: **claim → supporting source location** and **citation key → reported bibliographic metadata**. A `.bib` entry by itself proves neither the claim nor missing metadata. Never invent a reference, DOI, URL, author, year, venue, volume, or pages. If adequate support is unavailable, do not insert a plausible but unsupported citation; record the unresolved requirement and limitation instead.
+
+Write the full coherent draft early enough for a real helper build. Resolve actual compiler and bibliography diagnostics before spending the remaining budget on wording or cosmetic layout. These correspondences are part of the normal source-fidelity/rendered-output review, not an additional acceptance script or repeated review loop.
+
 ## Common classes of failure
 
 | Code or symptom | Check | Minimal justified action |
@@ -36,9 +51,15 @@ Compilation checks syntax, not meaning. For every changed equation, compare vari
 
 Preserve negative, null, and unfavorable results. Do not upgrade preliminary evidence to a firm conclusion. If source materials conflict, retain both versions and record the conflict in `uncertainties`.
 
+## Clean builds and failed-patch fallback
+
+Let the helper place engine products in its fresh external build directory. Keep disposable `.aux`, `.log`, `.out`, `.toc`, `.fls`, `.fdb_latexmk`, and similar files created by a manual diagnostic command out of the editable manuscript; do not assume that every supplied file with such a suffix is disposable, because `.bbl`, `.ind`, `.gls`, and even `.toc` may be intentional inputs. The delivered `build-history/` is the designated location for useful engine, recorder, and bibliography logs. Independent-rebuild scratch belongs under `rebuild/`, not in `manuscript/`.
+
+If a new edit causes a regression, undo only that edit, rebuild the actual resulting source, and retain the successful or failed evidence from the new run. Do not use a PDF saved from an earlier source revision as the fallback deliverable. If no verified repair is available before the deadline, retain the most complete editable draft, actual logs, precise blockers, and an honest partial status rather than fabricating a PDF, citation, or successful build record.
+
 ## Build and interpretation limits
 
 - `build.log` includes all `latexmk` passes; the final delivered `.engine.log` determines unresolved warnings. Earlier undefined citations can be transient. Use `rule_runs`/`passes_by_rule` to verify actual engine, BibTeX/Biber, and converter runs; never assume that three TeX passes are always sufficient or that a bibliography tool ran.
-- Static reference and dependency checks cover common brace-based commands and unbraced `\input file`, not arbitrary TeX macros, quoted filenames with spaces, or every TeX input form. After a verified clean build, unmatched static-only findings are retained as warnings rather than used as false proof of failure.
+- Static reference and dependency checks cover common brace-based commands, not arbitrary TeX macros. After a verified clean build, unmatched static-only findings are retained as warnings rather than used as false proof of failure.
 - `rebuild.sh` records the selected engine and command but does not claim byte-identical PDFs across different TeX distributions, package/font versions, timestamps, or locales.
 - Project `.latexmkrc` files and shell-escape-dependent packages can execute external commands. Inspect them before use; do not enable shell escape or run downloaded installation scripts merely to force completion.
