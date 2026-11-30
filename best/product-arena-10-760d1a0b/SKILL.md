@@ -9,12 +9,13 @@ description: >-
 
 # Minimal two-paper evidence graph
 
-A document-only, general workflow. It has no executable resource, third-party
-package, network access, database, renderer, or bundled scientific answer. Use
-only the actual case inputs, ordinary file tools, and JSON processing available
-in the runtime. Do not import or invoke another graph implementation. A short
-standard-library program written under `/app/work` for the current run is
-acceptable, but no such program is required or shipped with this Skill.
+This remains the conservative document-led workflow, with one small optional
+standard-library helper for final graph/query validation and replay. It has no
+third-party package, network access, database, renderer, or bundled scientific
+answer. Use only the actual case inputs, ordinary file tools, and JSON processing
+available in the runtime. Do not import or invoke another graph implementation.
+The Agent, not the helper, performs all reading, extraction, alignment, contract
+projection, and scientific auditing.
 
 ## Inputs and outputs
 
@@ -182,11 +183,16 @@ additions, merges, rejected merges, preserved IDs, and conflicts in
 
 ## Execute at least three directed graph queries
 
-First save the current graph as `/app/output/graph.json` with its entities,
-relations, sources, and alignment decisions. Reload `/app/output/graph.json`
-from disk and execute at least three actual queries against those serialized
-arrays using ordinary JSON/file tooling or an explicit traversal. Templates,
-planned questions, and model recollection do not count as execution.
+First save the **complete current graph draft** as `/app/output/graph.json` with
+its entities, relations, sources, and alignment decisions. Save all existing
+query specifications as an array in `/app/output/queries.json`, and save the
+complete current `/app/output/result.json` with honest `partial` status **before**
+calling the helper. A query draft needs `query_id`, `op`, complete `parameters`,
+and `direction`; it may also contain claimed results for the helper to check.
+Then reload `/app/output/graph.json` from disk and execute at least three actual
+queries against those serialized arrays, using the small helper below or ordinary
+JSON/file tooling and an explicit traversal. Templates, planned questions, and
+model recollection do not count as execution.
 
 Use IDs and predicates actually present in the graph:
 
@@ -214,6 +220,57 @@ relation. Save the same executed records as an array in
 field). Cover both source IDs across the query set. An executed empty result
 is valid: retain it and add an uncertainty that no graph match is not proof of
 absence in the full papers. Never invent an edge to make a query non-empty.
+
+### Optional bounded validation/replay helper
+
+After (never before) the three complete draft files above are safely saved, run:
+
+```bash
+python /skills/weekly-skill/scripts/query_helper.py \
+  --graph /app/output/graph.json \
+  --queries /app/output/queries.json \
+  --work /app/work/query-helper
+```
+
+The helper uses only the Python standard library and paths passed to it; it does
+not depend on cwd, HOME, network, or installation. It treats `graph.json`,
+`queries.json`, and `result.json` as read-only. It checks basic graph/query
+structure, distinct sources and source/evidence bindings, then **reloads the
+serialized graph from disk and executes every valid existing query**. It also
+recomputes and compares any claimed result IDs, counts, result subgraph, and
+embedded evidence rather than trusting `status: executed`. Its only writes are:
+
+- `/app/work/query-helper/query-helper-results.json`: canonical executed records,
+  checkpointed after each valid query and retained even when a later query fails;
+- `/app/work/query-helper/query-helper-report.json`: pass/fail status, input
+  hashes, executed IDs, structured errors, and explicit scope limits.
+
+For `neighbors`/`relations`, parameters are `entity_id` plus optional `predicate`
+(string or string array) and `source_id`. For `path`, use `start_entity_id`,
+`end_entity_id`, integer `max_depth` (0–4), and the same optional filters. Unknown
+parameters fail rather than being silently ignored. Empty relation matches are
+valid: the anchor and its evidence remain in a `neighbors`/`relations` subgraph,
+while `matched_relation_ids` is empty; a missing path has empty matched arrays.
+Zero matches alone never cause failure. Query source coverage can come from an
+explicit source filter even when its result is empty.
+
+Only after exit **0**, atomically copy the helper results to
+`/app/output/queries.json` (temporary sibling file plus replacement), then project
+the same records into the contract's actual query field and write `result.json`
+last. The helper deliberately does not read or modify `result.json` or interpret
+`output_contract`; preserve nested/closed schemas yourself. On **any nonzero
+exit**, do not promote helper results: preserve the original graph, existing
+queries, and last usable result checkpoint, keep the run honestly `partial`, and
+record the helper errors/report path. Completed helper-side records are diagnostic
+partial results, not permission to claim success. Fix the draft and rerun, or stop
+with usable partial files. If the helper itself is unavailable, do not install a
+replacement; the pre-existing ordinary JSON/explicit-traversal route remains the
+fallback, with `helper_not_run` disclosed.
+
+The helper cannot establish that a quote occurs in the original paper or that a
+relation is scientifically correct: it does not parse PDF/XML/material files,
+extract or align entities, render, or validate dynamic result contracts. Those
+checks remain mandatory in the document-led workflow.
 
 ## Final audit and failure handling
 
