@@ -1,0 +1,135 @@
+{
+  "schema_version": "1.0",
+  "case_id": "example-only-not-official",
+  "frozen": {
+    "audience": "Researchers already familiar with the example paper's field",
+    "total_minutes": 4,
+    "slide_count": 4,
+    "timing_basis": "planning_estimate_not_rehearsed",
+    "target_software": {"name": "Microsoft PowerPoint", "version": "Microsoft 365"},
+    "constraint_sources": ["example-case.json#/audience", "example-case.json#/total_minutes", "example-case.json#/slide_count"]
+  },
+  "sources": {
+    "paper": {
+      "path": "paper/example.pdf",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "evidence_inventory": [
+    {
+      "evidence_id": "E_EXAMPLE_PROBLEM",
+      "source_id": "paper",
+      "classification": "limitation",
+      "topic": "problem",
+      "pdf_page": 1,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact problem statement from the actual paper."
+    },
+    {
+      "evidence_id": "E_EXAMPLE_METHOD",
+      "source_id": "paper",
+      "classification": "paper_method",
+      "topic": "method",
+      "pdf_page": 2,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact method statement from the actual paper."
+    },
+    {
+      "evidence_id": "E_EXAMPLE_RESULT",
+      "source_id": "paper",
+      "classification": "paper_result",
+      "topic": "result",
+      "pdf_page": 3,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact result statement from the actual paper."
+    },
+    {
+      "evidence_id": "E_EXAMPLE_LIMIT",
+      "source_id": "paper",
+      "classification": "limitation",
+      "topic": "limitation",
+      "pdf_page": 4,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact limitation statement from the actual paper."
+    }
+  ],
+  "slides": [
+    {
+      "slide_id": "S01",
+      "layout": "Title and Content",
+      "narrative_role": "problem",
+      "title": "Example problem claim",
+      "title_evidence_ids": ["E_EXAMPLE_PROBLEM"],
+      "claim": "Replace with a defensible problem claim",
+      "claim_evidence_ids": ["E_EXAMPLE_PROBLEM"],
+      "duration_seconds": 50,
+      "items": [
+        {"item_id": "S01-I01", "role": "problem", "text": "Replace with a concise source-bound point", "evidence_ids": ["E_EXAMPLE_PROBLEM"]}
+      ],
+      "visuals": [],
+      "notes": [
+        {"note_id": "S01-N01", "text": "Replace with emphasis, scope and a transition that does not repeat the visible text.", "evidence_ids": ["E_EXAMPLE_PROBLEM"]}
+      ],
+      "audience_fit": "Example only: adapt the technical depth to the actual frozen audience.",
+      "slots": {"title": {"placeholder_idx": 0}, "body": {"placeholder_idx": 1}}
+    },
+    {
+      "slide_id": "S02",
+      "layout": "Title and Content",
+      "narrative_role": "method",
+      "title": "Example method claim",
+      "title_evidence_ids": ["E_EXAMPLE_METHOD"],
+      "claim": "Replace with the paper's actual mechanism",
+      "claim_evidence_ids": ["E_EXAMPLE_METHOD"],
+      "duration_seconds": 70,
+      "items": [
+        {"item_id": "S02-I01", "role": "method", "text": "Replace with the method and its necessary conditions", "evidence_ids": ["E_EXAMPLE_METHOD"]}
+      ],
+      "visuals": [],
+      "notes": [
+        {"note_id": "S02-N01", "text": "Replace with an explanation of mechanism, scope and the next evidence transition.", "evidence_ids": ["E_EXAMPLE_METHOD"]}
+      ],
+      "audience_fit": "Example only: retain mechanism rather than section-by-section paraphrase.",
+      "slots": {"title": {"placeholder_idx": 0}, "body": {"placeholder_idx": 1}}
+    },
+    {
+      "slide_id": "S03",
+      "layout": "Title and Content",
+      "narrative_role": "result",
+      "title": "Example result claim",
+      "title_evidence_ids": ["E_EXAMPLE_RESULT"],
+      "claim": "Replace with the key result at the strength reported",
+      "claim_evidence_ids": ["E_EXAMPLE_RESULT"],
+      "duration_seconds": 70,
+      "items": [
+        {"item_id": "S03-I01", "role": "result", "text": "Replace with the exact comparison scope and attribution", "evidence_ids": ["E_EXAMPLE_RESULT"]}
+      ],
+      "visuals": [],
+      "notes": [
+        {"note_id": "S03-N01", "text": "Replace with comparator, uncertainty and limitations without inventing numerical results.", "evidence_ids": ["E_EXAMPLE_RESULT"]}
+      ],
+      "audience_fit": "Example only: prioritize decisive evidence over exhaustive result inventory.",
+      "slots": {"title": {"placeholder_idx": 0}, "body": {"placeholder_idx": 1}}
+    },
+    {
+      "slide_id": "S04",
+      "layout": "Title and Content",
+      "narrative_role": "limitation",
+      "title": "Example limitation and conclusion",
+      "title_evidence_ids": ["E_EXAMPLE_LIMIT"],
+      "claim": "Replace with the supported conclusion and its boundary",
+      "claim_evidence_ids": ["E_EXAMPLE_LIMIT"],
+      "duration_seconds": 50,
+      "items": [
+        {"item_id": "S04-I01", "role": "limitation", "text": "Replace with the actual limitation or scoped unreported item", "evidence_ids": ["E_EXAMPLE_LIMIT"]}
+      ],
+      "visuals": [],
+      "notes": [
+        {"note_id": "S04-N01", "text": "Replace with the exact conclusion strength and remaining uncertainty; do not exceed the source.", "evidence_ids": ["E_EXAMPLE_LIMIT"]}
+      ],
+      "audience_fit": "Example only: close with supported implications and explicit limits.",
+      "slots": {"title": {"placeholder_idx": 0}, "body": {"placeholder_idx": 1}}
+    }
+  ],
+  "allow_slide_add_remove": false
+}
