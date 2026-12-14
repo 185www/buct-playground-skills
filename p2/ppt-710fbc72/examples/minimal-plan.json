@@ -1,0 +1,22 @@
+{
+  "example_only": true,
+  "case": {
+    "case_id": "synthetic-example-not-an-official-case",
+    "audience": "methods-review panel",
+    "total_minutes": 8,
+    "exact_slide_count": 2
+  },
+  "audience": "methods-review panel",
+  "total_minutes": 8,
+  "exact_slide_count": 2,
+  "minimum_font_sizes": {"title": 24, "body": 16, "table": 12},
+  "slide_layout_map": {"1": "Target Cover", "2": "Target Content"},
+  "shape_placeholder_map": {},
+  "page_evidence": {
+    "1": [{"source": "source.pptx", "locator": "slide1.xml title/subtitle; notesSlide1.xml"}],
+    "2": [{"source": "paper.pdf", "locator": "page 4, Fig. 2 and its complete caption"}, {"source": "source.pptx", "locator": "slide2.xml chart relationship and embedded-data part"}]
+  },
+  "deviations": {},
+  "preserve_background_slides": [],
+  "clone_auxiliary_types": ["ftr", "sldNum"]
+}
