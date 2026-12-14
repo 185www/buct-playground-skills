@@ -1,0 +1,25 @@
+{
+  "case_id": "synthetic-minimal-not-official",
+  "synthetic": true,
+  "observation_unit": "synthetic replicate",
+  "data_dictionary": {
+    "columns": [
+      {"name": "group", "description": "Synthetic treatment label"},
+      {"name": "replicate", "description": "Row index within a group", "unit": "index"},
+      {"name": "response", "description": "Synthetic response", "unit": "a.u."}
+    ]
+  },
+  "output_contract": {
+    "fields": {
+      "case_id": {"type": "string"},
+      "status": {"type": "string"},
+      "figures": {"type": "array"},
+      "captions": {"type": "array"},
+      "statistics": {"type": "object"},
+      "sources": {"type": "array"},
+      "uncertainty": {"type": "array"},
+      "change_records": {"type": "array"},
+      "checks": {"type": "object"}
+    }
+  }
+}
