@@ -1,0 +1,49 @@
+{
+  "plan_version": "1.0",
+  "case_id": "synthetic-minimal-001",
+  "sources": [
+    {
+      "source_id": "measurements",
+      "path": "measurements.csv",
+      "format": "csv",
+      "primary_key": "sample_id",
+      "columns": {
+        "sample_id": {"source_name": "sample_id", "type": "string", "description": "synthetic sample identifier"},
+        "group": {"source_name": "group", "type": "categorical"},
+        "response": {"source_name": "response_g", "type": "numeric", "unit": "g"},
+        "batch": {"source_name": "batch", "type": "categorical"}
+      }
+    },
+    {
+      "source_id": "metadata",
+      "path": "metadata.csv",
+      "format": "csv",
+      "primary_key": "sample_id",
+      "primary_key_strict": true,
+      "columns": {
+        "sample_id": {"source_name": "sample_id", "type": "string"},
+        "operator": {"source_name": "operator", "type": "categorical"}
+      }
+    }
+  ],
+  "joins": [
+    {"left": "measurements", "right": "metadata", "left_keys": ["sample_id"], "right_keys": ["sample_id"], "how": "left", "validate": "many_to_one"}
+  ],
+  "cleaning": {
+    "required_fields": ["sample_id", "group", "response"],
+    "unit_conversions": [{"rule_id": "g_to_mg", "column": "response", "from_unit": "g", "to_unit": "mg", "factor": 1000}],
+    "duplicates": {"action": "exclude_exact"}
+  },
+  "analyses": [
+    {"analysis_id": "descriptive", "kind": "descriptive", "columns": ["response"], "group_by": ["group"]},
+    {"analysis_id": "primary", "kind": "group_comparison", "question": "Synthetic group difference", "outcome": "response", "group": "group", "design": "independent", "test": "welch"}
+  ],
+  "figures": [
+    {"figure_id": "response_by_group", "kind": "box", "x": "group", "y": "response", "title": "SYNTHETIC response by group"}
+  ],
+  "task_responses": [
+    {"response_id": "A_minus_B", "value_path": "analyses.primary.effect_size.mean_difference", "analysis_ids": ["primary"], "source_refs": ["measurements.csv"]}
+  ],
+  "output_mapping": {},
+  "report": {"formats": ["html"]}
+}

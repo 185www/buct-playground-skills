@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/lineage-analysis/canonical-result.schema.json",
+  "title": "Canonical analysis result",
+  "type": "object",
+  "required": ["case_id", "status", "sources", "uncertainty", "change_records", "data_profile", "field_mapping", "cleaning", "analyses", "figures", "queries", "artifacts", "quality", "errors", "task_responses", "run"],
+  "properties": {
+    "case_id": {"type": "string"},
+    "status": {"enum": ["in_progress", "success", "partial", "failed"]},
+    "sources": {"type": "object"}, "uncertainty": {"type": "array"},
+    "change_records": {"type": "array"}, "data_profile": {"type": "object"},
+    "field_mapping": {"type": "object"}, "cleaning": {"type": "object"},
+    "analyses": {"type": "object"}, "figures": {"type": "object"},
+    "queries": {"type": "object"}, "artifacts": {"type": "object"},
+    "quality": {"type": "object"}, "errors": {"type": "array"},
+    "task_responses": {"type": "object"}, "joins": {"type": "array"},
+    "run": {"type": "object", "required": ["schema_version", "run_id", "revision", "code_sha256", "manifest"]}
+  },
+  "additionalProperties": true
+}

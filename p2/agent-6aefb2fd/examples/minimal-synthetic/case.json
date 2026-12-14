@@ -1,0 +1,20 @@
+{
+  "case_id": "synthetic-minimal-001",
+  "report_title": "SYNTHETIC minimal multi-table example",
+  "output_contract": {
+    "type": "object",
+    "properties": {
+      "case_id": {"type": "string"},
+      "status": {"type": "string"},
+      "sources": {"type": "array"},
+      "cleaning_summary": {"type": "object"},
+      "statistical_results": {"type": "array"},
+      "figures": {"type": "array"},
+      "report": {"type": "string"},
+      "uncertainty": {"type": "array"},
+      "change_records": {"type": "array"},
+      "quality": {"type": "object"}
+    },
+    "required": ["case_id", "status", "sources", "cleaning_summary", "statistical_results", "figures", "report", "uncertainty", "change_records", "quality"]
+  }
+}

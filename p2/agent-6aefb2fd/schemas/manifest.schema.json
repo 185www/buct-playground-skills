@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/lineage-analysis/manifest.schema.json",
+  "title": "Resumable run manifest",
+  "type": "object",
+  "required": ["schema_version", "run_id", "revision", "input_root", "work_root", "output_root", "input_hashes", "code_sha256", "stages"],
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "run_id": {"type": "string", "format": "uuid"},
+    "revision": {"type": "integer", "minimum": 0},
+    "created_at": {"type": "string", "format": "date-time"},
+    "input_root": {"type": "string"}, "work_root": {"type": "string"}, "output_root": {"type": "string"},
+    "case_id": {"type": "string"}, "basis": {"type": "string"},
+    "plan_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "code_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_hashes": {"type": "object", "additionalProperties": {"type": "object", "required": ["sha256", "bytes"], "properties": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": "integer", "minimum": 0}}}},
+    "ignored_inputs": {"type": "array", "items": {"type": "string"}},
+    "stages": {"type": "object", "propertyNames": {"enum": ["import", "clean", "analyze", "visualize", "report"]}, "additionalProperties": {"$ref": "#/$defs/stage"}},
+    "history": {"type": "array", "items": {"type": "object"}}
+  },
+  "$defs": {
+    "stage": {
+      "type": "object",
+      "required": ["stage", "status", "revision", "fingerprint", "dependencies", "input_hashes", "code_sha256", "attempts"],
+      "properties": {
+        "stage": {"enum": ["import", "clean", "analyze", "visualize", "report"]},
+        "status": {"enum": ["running", "complete", "failed"]},
+        "revision": {"type": "integer", "minimum": 0},
+        "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "dependencies": {"type": "object"},
+        "input_hashes": {"type": "object"}, "plan_sha256": {"type": "string"}, "code_sha256": {"type": "string"},
+        "output_hashes": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+        "started_at": {"type": ["string", "null"], "format": "date-time"},
+        "ended_at": {"type": ["string", "null"], "format": "date-time"},
+        "attempts": {"type": "integer", "minimum": 1},
+        "invalidation_reason": {"type": "string"},
+        "error": {"type": ["object", "null"]}
+      }
+    }
+  }
+}

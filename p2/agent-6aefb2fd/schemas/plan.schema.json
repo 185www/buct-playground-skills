@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/lineage-analysis/plan.schema.json",
+  "title": "Lineage analysis plan",
+  "type": "object",
+  "required": ["plan_version", "case_id", "sources", "analyses", "figures"],
+  "properties": {
+    "plan_version": {"const": "1.0"},
+    "case_id": {"type": "string", "minLength": 1},
+    "sources": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/source"}},
+    "joins": {"type": "array", "items": {"$ref": "#/$defs/join"}},
+    "cleaning": {"type": "object"},
+    "analyses": {"type": "array", "items": {"$ref": "#/$defs/analysis"}},
+    "figures": {"type": "array", "items": {"$ref": "#/$defs/figure"}},
+    "task_responses": {"type": "array", "items": {"$ref": "#/$defs/response"}},
+    "output_mapping": {"type": "object", "additionalProperties": {"oneOf": [{"type": "string"}, {"type": "object"}]}},
+    "report": {"type": "object", "properties": {"formats": {"type": "array", "items": {"enum": ["html", "docx", "pptx"]}, "uniqueItems": true}}},
+    "missing_tokens": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "source": {
+      "type": "object",
+      "required": ["source_id", "path"],
+      "properties": {
+        "source_id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]*$"},
+        "path": {"type": "string"},
+        "format": {"enum": ["csv", "tsv", "txt", "json", "xlsx", "xls", "sqlite", "sqlite3", "db"]},
+        "columns": {"type": "object"},
+        "primary_key": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+        "primary_key_strict": {"type": "boolean"},
+        "query": {"type": "string"},
+        "max_rows": {"type": "integer", "minimum": 1, "maximum": 100000},
+        "allow_empty": {"type": "boolean"},
+        "encoding": {"type": "string"},
+        "delimiter": {"type": "string"},
+        "header": {"type": ["integer", "null"]},
+        "column_names": {"type": "array", "items": {"type": "string"}},
+        "sheet": {}
+      },
+      "additionalProperties": true
+    },
+    "join": {
+      "type": "object",
+      "required": ["left", "right", "left_keys", "right_keys"],
+      "properties": {
+        "left": {"type": "string"}, "right": {"type": "string"},
+        "left_keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "right_keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "how": {"enum": ["left", "inner"]},
+        "validate": {"enum": ["one_to_one", "many_to_one", "one_to_many"]},
+        "allow_row_expansion": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "analysis": {
+      "type": "object",
+      "required": ["analysis_id", "kind"],
+      "properties": {
+        "analysis_id": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["descriptive", "group_comparison", "correlation", "linear_regression"]},
+        "question": {"type": "string"}, "columns": {"type": "array", "items": {"type": "string"}},
+        "group_by": {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+        "outcome": {"type": "string"}, "group": {"type": "string"},
+        "test": {"enum": ["welch", "mannwhitney", "anova", "kruskal"]},
+        "design": {"enum": ["independent", "paired", "repeated"]},
+        "x": {"type": "string"}, "y": {"type": "string"},
+        "method": {"enum": ["pearson", "spearman"]},
+        "predictors": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+      },
+      "additionalProperties": true
+    },
+    "figure": {
+      "type": "object",
+      "required": ["figure_id", "kind"],
+      "properties": {
+        "figure_id": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["histogram", "box", "scatter", "bar"]},
+        "title": {"type": "string"}, "column": {"type": "string"},
+        "x": {"type": "string"}, "y": {"type": "string"},
+        "bins": {"type": "integer", "minimum": 1, "maximum": 100},
+        "error": {"enum": ["ci95", "sd", "sem", "none"]}
+      },
+      "additionalProperties": false
+    },
+    "response": {
+      "type": "object",
+      "required": ["response_id"],
+      "properties": {
+        "response_id": {"type": "string"}, "value": {},
+        "value_path": {"type": "string"},
+        "analysis_ids": {"type": "array", "items": {"type": "string"}},
+        "source_refs": {"type": "array", "items": {"type": "string"}},
+        "uncertainty": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    }
+  }
+}

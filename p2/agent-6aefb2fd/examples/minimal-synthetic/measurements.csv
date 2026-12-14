@@ -1,0 +1,10 @@
+sample_id,group,response_g,batch
+S01,A,10,B1
+S02,A,12,B1
+S03,A,11,B2
+S04,A,,B2
+S05,B,14,B1
+S06,B,16,B2
+S07,B,15,B2
+S08,B,18,B3
+S08,B,18,B3
