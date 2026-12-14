@@ -1,0 +1,12 @@
+sample_id,batch_id,value,value_unit
+S1,B1,1,mg/L
+S1,B1,1,mg/L
+S1,B2,2,mg/L
+S2,B1,1000,ug/L
+S3,B1,ND,ug/L
+S4,B1,-999,ug/L
+S5,B1,,ug/L
+S6,B1,0,ug/L
+S7,B1,250,mg/L
+S8,B1,1.234567890123456789e3,ug/L
+S9,B1,NA,ug/L

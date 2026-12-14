@@ -1,0 +1,12 @@
+{
+  "table": "data.csv",
+  "missing_output": "NA",
+  "primary_key": ["sample_id", "batch_id"],
+  "duplicates": {
+    "exact": "keep_first",
+    "conflict": "review",
+    "keep_order": [{"field": "_source_row", "order": "asc"}]
+  },
+  "near_duplicates": {"keys": ["sample_id"], "protected": ["batch_id"]},
+  "fields": {"value": {"target_unit": "mg/L"}}
+}

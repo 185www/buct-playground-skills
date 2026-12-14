@@ -1,0 +1,13 @@
+{
+  "fields": {
+    "sample_id": {"type": "string", "trim": true, "normalize": {"case": "lower"}},
+    "batch_id": {"type": "string", "trim": true},
+    "value": {
+      "type": "decimal",
+      "unit_column": "value_unit",
+      "missing_tokens": {"ND": "below_detection_limit", "-999": "invalid_source", "": "entry_missing", "NA": "not_measured"},
+      "qc": {"minimum": 0, "maximum": 1000, "soft_maximum": 100, "action": "flag_keep"}
+    },
+    "value_unit": {"type": "string"}
+  }
+}
