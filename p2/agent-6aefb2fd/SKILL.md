@@ -74,6 +74,8 @@ Joins default to left/many-to-one. Validate actual key counts. Unexpected right-
 
 Missing values remain missing unless a rule explicitly excludes them. Never convert missing to zero or impute a mean by default. Invalid numeric text fails unless `invalid_numeric: "to_missing"` is explicitly chosen. Exact/key duplicates default to an error; choose an explicit keep/exclude action only after examining their meaning. IQR outliers are flagged and retained, never automatically deleted. Domain-range exclusions require declared bounds.
 
+Filters run after unit conversion and numeric typing and before duplicate handling. Their thresholds use the cleaned canonical field's post-conversion unit; the change record binds that field back to its source columns and reports eligible rows before/after. Ordered comparisons require a declared numeric column and finite numeric threshold. Missing numeric values do not satisfy `eq`, `ne`, `in`, `gte`, `lte`, `gt`, or `lt`; categorical `eq`/`ne` use exact cleaned-value equality/inequality. Unknown operators, absent columns, nonnumeric thresholds, and conversion conflicts fail explicitly rather than passing all rows. `cleaning_summary.row_counts` records each step through the analysis denominator.
+
 Every converted, excluded, or flagged row has a stable `record_id`, original source/row references, before/after values, rule ID, action, and reason in `cleaning-ledger.csv`. Analyses use only retained rows and separately report missing and excluded counts.
 
 ### Statistics

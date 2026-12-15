@@ -585,9 +585,10 @@ def normalize_columns(source, frame):
     mapping = source.get("columns", {})
     if not mapping:
         mapping = {c: {"source_name": c} for c in frame.columns}
-    rename, used = {}, set()
+    rename, used, normalized_mapping = {}, set(), {}
     for canonical, spec in mapping.items():
         spec = {"source_name": spec} if isinstance(spec, str) else spec
+        normalized_mapping[canonical] = spec
         original = spec.get("source_name", canonical)
         if original not in frame.columns:
             raise StageError("required_field_missing", f"{source['source_id']} missing column {original}")
@@ -599,7 +600,7 @@ def normalize_columns(source, frame):
     canonical_columns = [c for c in frame.columns if c in mapping]
     if not canonical_columns:
         raise StageError("required_field_missing", f"No mapped columns retained for {source['source_id']}")
-    return frame[canonical_columns], mapping
+    return frame[canonical_columns], normalized_mapping
 
 
 def run_import(ctx):
@@ -761,6 +762,21 @@ def ledger_entry(rule_id, action, record, column=None, before=None, after=None, 
             "before": before, "after": after, "reason": reason}
 
 
+def numeric_filter_threshold(value, rule_id, op):
+    if value is None or isinstance(value, bool):
+        raise StageError("task_contract_failure",
+                         f"Invalid filter {rule_id}: operator {op} requires a numeric threshold; got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise StageError("task_contract_failure",
+                         f"Invalid filter {rule_id}: operator {op} requires a numeric threshold; got {value!r}") from exc
+    if not math.isfinite(number):
+        raise StageError("task_contract_failure",
+                         f"Invalid filter {rule_id}: numeric threshold must be finite; got {value!r}")
+    return number
+
+
 def run_clean(ctx):
     plan = ctx["plan"]
     records = read_jsonl(ctx["stage_paths"]["import"] / "records.jsonl")
@@ -825,23 +841,76 @@ def run_clean(ctx):
                     ledger.append(ledger_entry("invalid_numeric", "to_missing", rec, column, value, None, "explicit rule"))
                 else:
                     raise StageError("data_issue", f"Invalid numeric value at {rec['record_id']}:{column}: {value}") from exc
-    # Domain filters are explicit sample-inclusion decisions.
+    rows_after_numeric_typing = sum(not r.get("exclusion_reasons") for r in records)
+    # Filters compare cleaned canonical values. Numeric thresholds therefore use the post-conversion unit.
+    supported_filter_ops = {"eq", "ne", "in", "gte", "lte", "gt", "lt"}
+    ordered_filter_ops = {"gte", "lte", "gt", "lt"}
     for rule in rules.get("filters", []):
-        rid, column, op, expected = rule.get("rule_id", "filter"), rule["column"], rule["op"], rule.get("value")
-        count = 0
+        rid, column, op, expected = rule.get("rule_id", "filter"), rule.get("column"), rule.get("op"), rule.get("value")
+        if not isinstance(op, str) or op not in supported_filter_ops:
+            raise StageError("task_contract_failure", f"Unknown filter operator for {rid}: {op!r}")
+        if column not in available:
+            raise StageError("required_field_missing", f"Filter {rid} requires absent canonical column: {column}")
+        numeric_column = types.get(column) == "numeric"
+        if op in ordered_filter_ops and not numeric_column:
+            raise StageError("task_contract_failure",
+                             f"Invalid filter {rid}: operator {op} requires a declared numeric column; got {column}")
+        comparison_expected = expected
+        if op == "in":
+            if not isinstance(expected, list):
+                raise StageError("task_contract_failure", f"Invalid filter {rid}: operator in requires a JSON array threshold")
+            if numeric_column:
+                comparison_expected = [numeric_filter_threshold(v, rid, op) for v in expected]
+        elif numeric_column:
+            comparison_expected = numeric_filter_threshold(expected, rid, op)
+        source_fields = {}
+        units = set()
+        for sid, mapping in ctx["import_result"]["field_mapping"].items():
+            if column not in mapping:
+                continue
+            spec = mapping[column]
+            source_fields[sid] = spec.get("source_name", column) if isinstance(spec, dict) else column
+            if isinstance(spec, dict) and spec.get("unit"):
+                units.add(spec["unit"])
+        for change in changes:
+            if change.get("column") == column and change.get("action") == "unit_convert":
+                units = {change["to_unit"]}
+        threshold_unit = "/".join(sorted(units)) if units else None
+        eligible_before = sum(not r.get("exclusion_reasons") for r in records)
+        count, newly_excluded = 0, 0
         for rec in records:
             value = rec["values"].get(column)
-            try:
-                keep = {"eq": value == expected, "ne": value != expected, "in": value in expected,
-                        "gte": float(value) >= float(expected), "lte": float(value) <= float(expected),
-                        "gt": float(value) > float(expected), "lt": float(value) < float(expected)}[op]
-            except (KeyError, TypeError, ValueError) as exc:
-                raise StageError("task_contract_failure", f"Invalid filter {rid}: {op}/{value}") from exc
+            # Missing numeric values never satisfy eq/ne/in or ordered numeric comparisons.
+            if numeric_column and value is None:
+                keep = False
+            elif op == "eq":
+                keep = value == comparison_expected
+            elif op == "ne":
+                keep = value != comparison_expected
+            elif op == "in":
+                keep = value in comparison_expected
+            elif op == "gte":
+                keep = value is not None and value >= comparison_expected
+            elif op == "lte":
+                keep = value is not None and value <= comparison_expected
+            elif op == "gt":
+                keep = value is not None and value > comparison_expected
+            else:  # op == "lt"; all operators were validated before iterating over records.
+                keep = value is not None and value < comparison_expected
             if not keep:
+                if not rec.get("exclusion_reasons"):
+                    newly_excluded += 1
                 rec.setdefault("exclusion_reasons", []).append(rid)
                 ledger.append(ledger_entry(rid, "exclude", rec, column, value, None, f"filter {op} {expected}"))
                 count += 1
-        changes.append({"rule_id": rid, "action": "exclude_filter", "column": column, "count": count})
+        eligible_after = sum(not r.get("exclusion_reasons") for r in records)
+        changes.append({"rule_id": rid, "action": "exclude_filter", "column": column, "count": count,
+                        "newly_excluded_rows": newly_excluded, "eligible_rows_before": eligible_before,
+                        "eligible_rows_after": eligible_after, "operator": op, "threshold": expected,
+                        "threshold_unit": threshold_unit, "value_field": f"values.{column}",
+                        "source_fields": source_fields,
+                        "comparison_stage": "after_unit_conversion_and_numeric_typing"})
+    rows_after_filters = sum(not r.get("exclusion_reasons") for r in records)
     # Exact and key duplicates use raw evidence and deterministic source order.
     duplicate = rules.get("duplicates", {"action": "error"})
     action = duplicate.get("action", "error")
@@ -876,6 +945,7 @@ def run_clean(ctx):
             rec.setdefault("exclusion_reasons", []).append("duplicate")
             ledger.append(ledger_entry("duplicate", "exclude", rec, reason=f"duplicate of {first}"))
         changes.append({"rule_id": "duplicate", "action": action, "count": len(duplicates), "keys": keys})
+    rows_after_duplicates = sum(not r.get("exclusion_reasons") for r in records)
     # Explicit missing-value exclusions only; default is retain and let each analysis report missingness.
     for column in rules.get("exclude_if_missing", []):
         count = 0
@@ -885,6 +955,7 @@ def run_clean(ctx):
                 ledger.append(ledger_entry("exclude_if_missing", "exclude", rec, column, rec["raw_values"].get(column), None))
                 count += 1
         changes.append({"rule_id": f"missing:{column}", "action": "exclude", "column": column, "count": count})
+    rows_after_exclude_if_missing = sum(not r.get("exclusion_reasons") for r in records)
     for rule in rules.get("range_checks", []):
         column, count = rule["column"], 0
         lower, upper = rule.get("min"), rule.get("max")
@@ -907,6 +978,7 @@ def run_clean(ctx):
             raise StageError("data_issue", f"Domain range violation: {column}", {"record_ids": bad[:20]})
         changes.append({"rule_id": rule.get("rule_id", "range"), "action": action,
                         "column": column, "count": count})
+    rows_after_range_checks = sum(not r.get("exclusion_reasons") for r in records)
     # Statistical outliers are flagged only, never automatically removed.
     for rule in rules.get("outlier_flags", []):
         column = rule["column"]
@@ -935,8 +1007,13 @@ def run_clean(ctx):
     excluded = [r for r in records if r.get("exclusion_reasons")]
     for rec in records:
         rec["included"] = not rec.get("exclusion_reasons")
+    row_counts = {"input_rows": len(records), "after_unit_conversion": len(records),
+                  "after_numeric_typing": rows_after_numeric_typing, "after_filters": rows_after_filters,
+                  "after_duplicates": rows_after_duplicates,
+                  "after_exclude_if_missing": rows_after_exclude_if_missing,
+                  "after_range_checks": rows_after_range_checks, "analysis_rows": len(included)}
     summary = {"input_rows": len(records), "analysis_rows": len(included), "excluded_rows": len(excluded),
-               "missing_by_column": missing, "change_records": changes,
+               "missing_by_column": missing, "change_records": changes, "row_counts": row_counts,
                "ledger_rows": len(ledger), "policy": "missing values are retained unless explicitly excluded; outliers are flagged, not auto-deleted"}
     stage_dir = ctx["stage_dir"]
     write_jsonl(stage_dir / "cleaned.jsonl", records)
@@ -1422,6 +1499,13 @@ def render_report(canonical, case, task_text):
                       "| Rule | Action | Column | Count |", "|---|---|---|---:|"])
         for change in cleaning.get("change_records", []):
             lines.append(f"| {change.get('rule_id')} | {change.get('action')} | {change.get('column', '')} | {change.get('count', 0)} |")
+            if change.get("action") == "exclude_filter":
+                unit = f" {change['threshold_unit']}" if change.get("threshold_unit") else ""
+                lines.append(f"Filter `{change['rule_id']}` compared `{change['value_field']}` after unit conversion and numeric typing: "
+                             f"`{change['operator']} {fmt(change.get('threshold'))}{unit}`; source fields {fmt(change.get('source_fields', {}))}; "
+                             f"eligible rows {change.get('eligible_rows_before')}→{change.get('eligible_rows_after')}.")
+        if cleaning.get("row_counts"):
+            lines.extend(["", "Row counts by cleaning step: " + fmt(cleaning["row_counts"])])
         lines.extend(["", "Missing values by retained column: " + fmt(cleaning.get("missing_by_column", {}))])
     else:
         lines.append("Cleaning has not completed; no cleaning result is claimed.")
