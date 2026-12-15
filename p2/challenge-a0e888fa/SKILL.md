@@ -35,8 +35,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$S/scripts/cleaning.py" run --input /input --
 ### 缺失、单位和日期
 
 - 空单元格可归类为录入缺失；`ND`、`-999` 等只有在实际规则中才能映射为相应语义。未映射时保留原值并审查。
-- 区分未测、低于检出限、录入缺失、无效源值和真实 0；所有缺失类别只规范化为指定缺失表示，绝不计算替代值。
-- 单位按量纲、精确因子和方向转换，保留原始文本与公式。源单位缺失、量纲不符、显式因子与已知 SI 关系冲突或反向换算不能有限精确表示时，保留原值并维持 partial。
+- 区分未测、低于检出限、录入缺失、无效源值和真实 0；所有缺失类别只规范化为指定缺失表示，绝不计算替代值。数值型 `missing_output`（包括 `0`）不得充当普通数值缺失标记：实际记录合同允许 `null` 时改用显式 `null` 并保留逐单元格类别；合同不能表达时拒绝该表示、保留原值或待审转换值并维持 partial。
+- 单位按量纲、精确因子和方向转换，保留原始文本与公式。JSON/YAML 规则、override 和 JSON 数据在 Decimal 化之前不经过二进制 float；JSON 数值按原精度输出。源单位缺失、量纲不符、显式因子与已知 SI 关系冲突或反向换算不能有限精确表示时，保留原值并维持 partial。
 - 日期仅按声明格式转换，不添加时区或有效位规则。
 
 ### 重复与异常
@@ -48,7 +48,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$S/scripts/cleaning.py" run --input /input --
 
 ### 合同中的任务特有分析
 
-若实际 `output_contract` 还要求统计、代码结果或其他非固定字段，根据当前材料完成并将字段值写入 `/app/work/result_overrides.json`，同时在 `/app/output` 保存分析代码/来源。不得覆盖 case ID、状态、来源、不确定性、change records、清洗记录、质量报告等确定字段，不得增加合同外字段。优先完整重跑 `run`。
+若实际 `output_contract` 还要求统计、代码结果或其他非固定字段，根据当前材料完成并将字段值写入 `/app/work/result_overrides.json`，同时在 `/app/output` 保存分析代码/来源。Schema 的 `default`/`const` 只是约束注解，不能代替真实计算；没有确定结果或显式 override 时保留诚实缺失并阻止 success。不得覆盖 case ID、状态、来源、不确定性、change records、清洗记录、质量报告等确定字段，不得增加合同外字段。优先完整重跑 `run`。
 
 仅当核心清洗数据不变、只需补全非确定合同字段或复核既有输出时，才使用：
 
@@ -70,7 +70,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$S/scripts/cleaning.py" finalize --input /inp
 PYTHONDONTWRITEBYTECODE=1 python3 "$S/scripts/verify_outputs.py" --input /input --output /app/output --report /app/output/independent_verification.json
 ```
 
-核验从最终 CSV/JSONL 独立重算行分区、缺失分子/分母/类别、重复组、QC 和转换，复核精确公式、规则指针、合同键集/类型以及嵌入结果逐字段内容。报告与结果不一致、输入指纹陈旧或存在未决审查时不得声称 success。
+核验从最终 CSV/JSONL 独立重算行分区、缺失分子/分母/类别、重复组、QC 和转换，复核精确公式、规则指针及递归合同 required/type/additionalProperties。实际使用的 `records`、`cleaned_records`、`cleaned_data`、`rows` 别名均与同一最终 CSV 逐记录逐字段比较，包括空单元格对应键；源 `record_id` 与内部 lineage ID 按 provenance 映射分别回读。报告与结果不一致、输入指纹陈旧或存在未决审查时不得声称 success。
 
 - `success`：合同完整、无未决问题且独立校验通过。
 - `partial`：已完成部分可用，明确列出材料缺失、规则不明、冲突或不支持的任务；可用已披露的 null 占位等待续做。

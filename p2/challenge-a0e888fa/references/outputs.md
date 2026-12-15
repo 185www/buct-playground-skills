@@ -6,7 +6,7 @@
 
 | 文件 | 内容与复核用途 |
 |---|---|
-| `cleaned.csv` | 最终保留记录；`table_id`、稳定 `record_id` 和科学字段分开 |
+| `cleaned.csv` | 最终保留记录；`table_id`、内部稳定行 ID 和科学字段分开。源表自有 `record_id` 原样保留，内部 ID 使用 `_clean_record_id` 或无冲突替代名，实际列名与来源映射见 `provenance.json.tables[].lineage`；CSV headers 包含全部实际字段 |
 | `excluded_records.csv` | 被排除记录、排除原因、重复组和保留记录对照；非重复排除的保留 ID 为空 |
 | `raw_records.jsonl` | 原始记录、原文件 SHA-256、来源记录位置 |
 | `audit_records.jsonl` | 每条输入的原值、清洗值、主键、行状态、QC 标记、change ID 和排除信息 |
@@ -34,8 +34,8 @@
 - 从重复组与审计核对保留/排除关系，禁止已排除记录出现 retained 动作；
 - 从 change 记录重算转换数并用独立精确算术复核公式；
 - 验证规则 JSON Pointer 实际可解析；
-- 对嵌入结果的清洗记录逐记录逐字段比较，对质量报告、change 对象/ID 和来源做内容等值比较；
-- 检查合同精确键集、JSON 类型、精确 case_id 和 success 门禁。
+- 对实际使用的 `records`、`cleaned_records`、`cleaned_data`、`rows` 别名逐记录逐字段比较到同一最终 CSV，空单元格也不能省略嵌入键；对质量报告、change 对象/ID 和来源做内容等值比较；
+- 检查合同精确键集、递归 required/JSON 类型/additionalProperties、精确 case_id 和 success 门禁；按 lineage 映射分别核对源 `record_id` 与内部行 ID。
 
 校验器通过只证明上述已检查项目一致，不证明科学规则本身完整或隐藏评分结果。
 
@@ -44,7 +44,7 @@
 - `success`：所有合同必需字段有证据值，无未决科学/材料问题，独立校验通过。
 - `partial`：已完成部分可用，但有材料缺失、规则不明、主键冲突、合同缺项、不支持的任务或其他明确限制。partial 可用 `null` 保留已披露的占位，Agent 续做后重跑。
 - `failed`：无法取得可用表格、case 损坏或发生阻止正常收尾的工具失败。
-- `run` 在 success 或结构完整且可复核的 partial 时退出 0；校验失败、无法保留合同完整结果或 finalize 失败时退出非 0。命令参数错误由 argparse 返回 2。
+- `run` 在 success 或结构完整且可复核的 partial 时退出 0；校验失败、无法保留合同完整结果或 finalize 失败时退出非 0。`independent_verification.valid=true` 仅表示已执行的一致性与合同检查通过，不单独等同于任务 success；仍须读取 `result.status` 和 `review_required.json`。命令参数错误由 argparse 返回 2。
 
 损坏文件、缺失字典、规则不明、工具失败和不支持的任务分别记录，不能混写成“完成”。空表是合法输入：可成功交付零行和零分母，但不得据此推断总体。整列缺失可在规则完整时成功交付，所有值仍为规范缺失。
 

@@ -78,12 +78,70 @@ def json_default(value: Any) -> Any:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
+def json_dumps(value: Any, *, ensure_ascii: bool = False, indent: int | None = None,
+               sort_keys: bool = False) -> str:
+    """Serialize JSON without converting decimal lexemes through binary floats."""
+    def encode(item: Any, level: int) -> str:
+        if item is None:
+            return "null"
+        if isinstance(item, Decimal):
+            if not item.is_finite():
+                raise ValueError("Non-finite Decimal is not valid JSON")
+            return decimal_text(item)
+        if isinstance(item, bool):
+            return "true" if item else "false"
+        if isinstance(item, int):
+            return str(item)
+        if isinstance(item, float):
+            raise TypeError("Binary float reached JSON serialization; use the exact Decimal input path")
+        if isinstance(item, str):
+            return json.dumps(item, ensure_ascii=ensure_ascii)
+        if isinstance(item, (datetime, date, time)):
+            return encode(item.isoformat(), level)
+        if isinstance(item, dict):
+            entries = list(item.items())
+            if sort_keys:
+                entries.sort(key=lambda pair: pair[0])
+            if not entries:
+                return "{}"
+            parts = []
+            for key, nested in entries:
+                if not isinstance(key, str):
+                    raise TypeError("JSON object keys must be strings")
+                encoded_key = json.dumps(key, ensure_ascii=ensure_ascii)
+                parts.append((encoded_key, encode(nested, level + 1)))
+            if indent is None:
+                return "{" + ",".join(f"{key}:{nested}" for key, nested in parts) + "}"
+            inner = "\n" + " " * (indent * (level + 1))
+            outer = "\n" + " " * (indent * level)
+            return "{" + inner + ("," + inner).join(f"{key}: {nested}" for key, nested in parts) + outer + "}"
+        if isinstance(item, (list, tuple)):
+            if not item:
+                return "[]"
+            parts = [encode(nested, level + 1) for nested in item]
+            if indent is None:
+                return "[" + ",".join(parts) + "]"
+            inner = "\n" + " " * (indent * (level + 1))
+            outer = "\n" + " " * (indent * level)
+            return "[" + inner + ("," + inner).join(parts) + outer + "]"
+        return encode(json_default(item), level)
+    return encode(value, 0)
+
+
 def atomic_json(path: Path, value: Any) -> None:
-    atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False, default=json_default) + "\n")
+    atomic_text(path, json_dumps(value, indent=2) + "\n")
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON number is not supported: {value}")
+
+
+def json_loads(text: str) -> Any:
+    return json.loads(text, parse_float=Decimal, parse_constant=_reject_json_constant)
 
 
 def load_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return json_loads(path.read_text(encoding="utf-8-sig"))
 
 
 def load_structured(path: Path) -> Any:
@@ -95,7 +153,16 @@ def load_structured(path: Path) -> Any:
             import yaml  # type: ignore
         except ImportError as exc:
             raise RuntimeError("YAML input requires PyYAML; transcribe the actual rules to agent_rules.json with source locators") from exc
-        return yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        class ExactSafeLoader(yaml.SafeLoader):
+            pass
+
+        def exact_yaml_float(loader: Any, node: Any) -> Decimal:
+            # PyYAML resolves the tag but this constructor receives the original scalar,
+            # so no binary float is created before Decimal parsing.
+            return parse_decimal(loader.construct_scalar(node).replace("_", ""))
+
+        ExactSafeLoader.add_constructor("tag:yaml.org,2002:float", exact_yaml_float)
+        return yaml.load(path.read_text(encoding="utf-8-sig"), Loader=ExactSafeLoader)
     raise ValueError(f"Unsupported structured rule format: {path.name}")
 
 
@@ -305,6 +372,49 @@ def valid_json_type(value: Any, schema: dict[str, Any]) -> bool:
         if kind == "object" and isinstance(value, dict):
             return True
     return False
+
+
+def validate_json_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
+    """Validate the used JSON Schema subset recursively, including nested records."""
+    if not isinstance(schema, dict):
+        return []
+    errors: list[str] = []
+    types = schema_types(schema)
+    if types and not valid_json_type(value, schema):
+        return [f"{path}: expected type {types}, got {type(value).__name__}"]
+    if "const" in schema and value != schema["const"]:
+        errors.append(f"{path}: value differs from const")
+    enum = schema.get("enum")
+    if isinstance(enum, list) and value not in enum:
+        errors.append(f"{path}: value is not in enum")
+    if value is None:
+        return errors
+    if isinstance(value, dict):
+        required = schema.get("required", [])
+        if isinstance(required, list):
+            for key in required:
+                if key not in value:
+                    errors.append(f"{path}: missing required property {key}")
+        properties = schema.get("properties", {})
+        if isinstance(properties, dict):
+            for key, nested_schema in properties.items():
+                if key in value and isinstance(nested_schema, dict):
+                    errors.extend(validate_json_schema(value[key], nested_schema, f"{path}.{key}"))
+        additional = schema.get("additionalProperties", True)
+        known = set(properties) if isinstance(properties, dict) else set()
+        extras = [key for key in value if key not in known]
+        if additional is False:
+            for key in extras:
+                errors.append(f"{path}: additionalProperties forbids {key}")
+        elif isinstance(additional, dict):
+            for key in extras:
+                errors.extend(validate_json_schema(value[key], additional, f"{path}.{key}"))
+    if isinstance(value, list):
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for index, item in enumerate(value):
+                errors.extend(validate_json_schema(item, item_schema, f"{path}[{index}]"))
+    return errors
 
 
 def safe_relative(root: Path, value: Any) -> Path:

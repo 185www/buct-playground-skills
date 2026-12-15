@@ -49,7 +49,7 @@ JSON、JSONL、CSV、TSV、XLSX 可作为数据表。字典/workorder 可为 JSO
 
 规范类别为 `not_measured`、`below_detection_limit`、`entry_missing`、`invalid_source`、`not_applicable`、`unclassified_missing`。也识别文档中常见同义拼写并归一到这些类别。空单元格默认是 `entry_missing`；`ND`、`-999` 等没有显式映射时保留原值并请求审查，不能因字段已有其他缺失映射而被改判为无效数值。真实数值 0 从不进入缺失计数。
 
-缺失或无效源值只得到 `missing_output`（默认 `NA`）、类别、原因和审计，不计算均值，不插补，不以前值/后值填充。无效化不代表删除原值：原始文本始终保留在 `raw_records.jsonl`、逐记录审计和 change 记录中。
+缺失或无效源值只得到 `missing_output`（默认 `NA`）、类别、原因和审计，不计算均值，不插补，不以前值/后值填充。数值型 `missing_output`（如 `0`）与真实测量数值存在歧义：若实际嵌入记录合同允许 `null`，脚本改用显式 `null`，在 `missingness.csv` 和 change 记录中保留类别，并记录该表示调整；若合同不允许 `null`，则拒绝该表示，保留原值或待审转换值，写入 `rule_conflict` 并阻止 success。CSV 中 JSON `null` 对应空单元格，只有嵌入记录键和 missingness 明细共同构成完整缺失语义。无效化不代表删除原值：原始文本始终保留在 `raw_records.jsonl`、逐记录审计和 change 记录中。
 
 ## 4. 数值、单位与日期
 
@@ -68,7 +68,7 @@ JSON、JSONL、CSV、TSV、XLSX 可作为数据表。字典/workorder 可为 JSO
 }
 ```
 
-数值以十进制解析，禁止 NaN/Infinity。换算执行 `(source_value * factor) + offset`，记录原始数值文本、源/目标单位、量纲、方向、因子、偏移和公式。算术使用足够精度的精确十进制路径；反向换算只在倒数及偏移可有限精确表示时执行。mg/L、μg/mL、µg/mL 等等价单位先规范微符号，再核对质量/体积量纲和精确比例。已知 SI 关系与显式因子不一致时拒绝换算。ppm 等依赖密度或物种的定义不做自动换算。声明 `target_unit` 而源单位缺失时保留原值并转 partial。
+数值以十进制解析，禁止 NaN/Infinity。JSON 规则、JSON 数据表和 `result_overrides.json` 的小数直接解析为 Decimal；YAML 浮点标签也从原始标量构造 Decimal，禁止先形成二进制 float。JSON 数字输出仍为数字而非加引号字符串，序列化遇到未转换的二进制 float 会明确失败。换算执行 `(source_value * factor) + offset`，记录原始数值文本、源/目标单位、量纲、方向、因子、偏移和公式。算术使用足够精度的精确十进制路径；反向换算只在倒数及偏移可有限精确表示时执行。mg/L、μg/mL、µg/mL 等等价单位先规范微符号，再核对质量/体积量纲和精确比例。已知 SI 关系与显式因子不一致时拒绝换算。ppm 等依赖密度或物种的定义不做自动换算。声明 `target_unit` 而源单位缺失时保留原值并转 partial。
 
 日期必须声明 `input_formats` 和 `output_format`；`ISO8601` 可显式使用。不猜测 `01/02/03`，不自行添加或转换时区，不自行规定有效位。XLSX 原生时间对象先记录为带单元格位置的 ISO 序列化 warning，再按字段规则处理。
 
@@ -143,4 +143,4 @@ JSON、JSONL、CSV、TSV、XLSX 可作为数据表。字典/workorder 可为 JSO
 }
 ```
 
-任务特有的统计、描述或可视化字段若出现在实际 `output_contract`，由 Agent 根据当前材料计算，并将结果写入 `/app/work/result_overrides.json`。不得覆盖 `case_id`、status、sources、uncertainty、change records、清洗记录或质量报告等确定字段；不得增加合同外字段。数值分析代码和来源说明应保存到 `/app/output`。本 Skill 不把聚合表描述包装成总体推断或假设检验。
+任务特有的统计、描述或可视化字段若出现在实际 `output_contract`，由 Agent 根据当前材料计算，并将结果写入 `/app/work/result_overrides.json`。`default` 和 `const` 不会自动生成分析结果；只有真实确定值或当前案例的显式 override 可以填值。override 会递归检查嵌套 required、类型和 additionalProperties，错误值可保留用于诊断但不能 success。不得覆盖 `case_id`、status、sources、uncertainty、change records、清洗记录或质量报告等确定字段；不得增加合同外字段。数值分析代码和来源说明应保存到 `/app/output`。本 Skill 不把聚合表描述包装成总体推断或假设检验。

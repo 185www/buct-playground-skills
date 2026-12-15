@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -106,9 +107,13 @@ def read_delimited(path: Path, delimiter: str | None = None, encoding: str | Non
             "delimiter": delimiter, "decode_attempts": tried, "warnings": warnings}
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON number is not supported: {value}")
+
+
 def _json_loads(text: str) -> Any:
-    # JSON decimal lexemes become strings rather than binary floats. Integers remain integers.
-    return json.loads(text, parse_float=str)
+    # Keep the original decimal lexeme in Decimal; never create a binary float.
+    return json.loads(text, parse_float=Decimal, parse_constant=_reject_json_constant)
 
 
 def read_json_table(path: Path) -> dict[str, Any]:

@@ -23,9 +23,9 @@ from typing import Any
 
 from common import (
     MISSING_CATEGORIES, atomic_json, atomic_text, compact_id, conversion_for,
-    decimal_text, exact_affine, json_default, load_json, load_structured, normalize_category, normalize_unit,
-    parse_decimal, safe_relative, schema_types, sha256_bytes, sha256_file,
-    valid_json_type,
+    decimal_text, exact_affine, json_dumps, json_loads, load_json, load_structured,
+    normalize_category, normalize_unit, parse_decimal, safe_relative, schema_types,
+    sha256_bytes, sha256_file, validate_json_schema,
 )
 from table_io import TableReadError, read_table
 
@@ -181,7 +181,7 @@ def csv_scalar(value: Any) -> Any:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return json_dumps(value)
     return value
 
 
@@ -195,7 +195,7 @@ def csv_bytes(headers: list[str], rows: list[dict[str, Any]]) -> str:
 
 
 def jsonl_text(rows: list[dict[str, Any]]) -> str:
-    return "".join(json.dumps(row, ensure_ascii=False, allow_nan=False, default=json_default, separators=(",", ":")) + "\n" for row in rows)
+    return "".join(json_dumps(row) + "\n" for row in rows)
 
 
 def parse_rule_cell(value: Any) -> Any:
@@ -203,7 +203,7 @@ def parse_rule_cell(value: Any) -> Any:
         stripped = value.strip()
         if stripped.startswith(("{", "[")):
             try:
-                return json.loads(stripped)
+                return json_loads(stripped)
             except json.JSONDecodeError:
                 pass
     return value
@@ -266,6 +266,7 @@ class Engine:
         self.fatal = False
         self.closed_case_id_conflict = False
         self.overrides: dict[str, Any] = {}
+        self._missing_policy_keys: set[tuple[str, str, str]] = set()
         self._load_case_and_manifest()
 
     def issue(self, category: str, message: str, **details: Any) -> None:
@@ -376,7 +377,7 @@ class Engine:
         types = schema_types(schema)
         if "string" in types and not isinstance(value, str):
             if key in ("quality_report", "statistics", "summary"):
-                return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                return json_dumps(value)
             if key in ("cleaned_records", "cleaned_data", "records", "rows"):
                 return "cleaned.csv"
         if "array" in types and isinstance(value, dict):
@@ -420,11 +421,10 @@ class Engine:
                 value = overrides[key]
             elif existing and key in existing:
                 value = existing[key]
-            elif "default" in schema:
-                value = deepcopy(schema["default"])
-            elif "const" in schema:
-                value = deepcopy(schema["const"])
             else:
+                # Schema annotations describe acceptable output; they are not evidence
+                # for an uncomputed analysis result. Only an explicit case override
+                # or a deterministic source above can populate such a field.
                 value = None
             if normalized == "status":
                 enum = schema.get("enum")
@@ -434,8 +434,9 @@ class Engine:
             result[key] = value
             if key in required and value is None:
                 unknown_required.append(key)
-            if validate and not valid_json_type(value, schema):
-                self.issue("contract_type_error", f"Contract field {key} does not match declared type {schema.get('type')}", field=key)
+            if validate:
+                for error in validate_json_schema(value, schema, key):
+                    self.issue("contract_type_error", f"Contract field {error}", field=key)
         return result, unknown_required
 
     def write_initial_partial(self) -> None:
@@ -550,14 +551,25 @@ class Engine:
                 if any(item["table_id"] == table_id for item in self.table_manifest):
                     table_id = f"{table_id}_{table_index:02d}{sheet_index:02d}"
                 config = self.table_config(options)
+                source_has_record_id = "record_id" in table["headers"]
+                id_column = "record_id"
+                if source_has_record_id:
+                    id_column = "_clean_record_id"
+                    suffix = 2
+                    while id_column in table["headers"] or id_column == "table_id":
+                        id_column = "_clean_lineage_id" if suffix == 2 else f"_clean_lineage_id_{suffix}"
+                        suffix += 1
+                lineage = {"internal_id_column": id_column,
+                           "source_record_id_column": "record_id" if source_has_record_id else None,
+                           "internal_id_semantics": "generated stable cleaning-row ID: table_id:Rxxxxxx",
+                           "source_record_id_semantics": "unmodified source record_id column" if source_has_record_id else None}
                 table_info = {"table_id": table_id, "path": path.relative_to(self.input_root).as_posix(),
                               "sha256": sha256_file(path), "encoding": table["encoding"], "delimiter": table["delimiter"],
                               "headers": table["headers"], "row_count": len(table["rows"]),
-                              "decode_attempts": table["decode_attempts"], "config": config}
+                              "decode_attempts": table["decode_attempts"], "lineage": lineage, "config": config}
                 self.table_manifest.append(table_info)
                 for warning in table["warnings"]:
                     self.warnings.append({"table_id": table_id, **warning})
-                id_column = "record_id" if "record_id" not in table["headers"] else "_clean_record_id"
                 for local_index, (values, source_row) in enumerate(zip(table["rows"], table["source_lines"]), start=1):
                     record_id = f"{table_id}:R{local_index:06d}"
                     source = {"path": table_info["path"], "sha256": table_info["sha256"],
@@ -655,10 +667,65 @@ class Engine:
                     return token
         return None
 
+    def contract_allows_null_field(self, field: str) -> bool:
+        """Check every actual embedded-record alias that exposes this column."""
+        properties, _, _ = self.contract_parts()
+        found_array = False
+        for alias in ("cleaned_records", "cleaned_data", "records", "rows"):
+            if alias not in properties:
+                continue
+            schema = properties[alias]
+            alias_types = schema_types(schema)
+            # _adapt_known emits a path string whenever string is allowed; otherwise
+            # an array declaration or an unconstrained schema exposes actual records.
+            if "string" in alias_types or (alias_types and "array" not in alias_types):
+                continue
+            found_array = True
+            item_schema = schema.get("items", {})
+            if not isinstance(item_schema, dict):
+                item_schema = {}
+            item_types = schema_types(item_schema)
+            if item_types and "object" not in item_types:
+                return False
+            item_properties = item_schema.get("properties")
+            if not isinstance(item_properties, dict):
+                continue
+            if field not in item_properties:
+                if item_schema.get("additionalProperties") is False:
+                    return False
+                continue
+            field_schema = item_properties[field]
+            if isinstance(field_schema, dict):
+                field_types = schema_types(field_schema)
+                if field_types and "null" not in field_types:
+                    return False
+        return found_array
+
+    def missing_output_policy(self, config: dict[str, Any], field: str) -> tuple[Any, str]:
+        raw = config.get("missing_output", config.get("missing_representation", "NA"))
+        numeric = False
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                parse_decimal(raw)
+                numeric = True
+            except (InvalidOperation, ValueError):
+                pass
+        if raw is not None and not numeric:
+            return str(raw), "text"
+        key = (str(raw), field, "null" if self.contract_allows_null_field(field) else "reject")
+        if key[2] == "null":
+            if numeric and key not in self._missing_policy_keys:
+                self.warnings.append({"warning": f"Numeric missing_output {raw!r} for {field} is ambiguous with a measured number; explicit JSON null is used instead, with missing_category retained in missingness.csv and change_records.jsonl"})
+            self._missing_policy_keys.add(key)
+            return None, "null"
+        if key not in self._missing_policy_keys:
+            self.issue("rule_conflict", f"missing_output {raw!r} for {field} is numeric/ambiguous and the actual record contract cannot represent an explicit null with its missing category; the representation rule is rejected and no zero replacement is emitted", field=field)
+        self._missing_policy_keys.add(key)
+        return raw, "reject"
+
     def process_record(self, audit: dict[str, Any], config: dict[str, Any], id_column: str) -> None:
         original = audit["original_record"]
         cleaned = audit["cleaned_record"]
-        missing_output = str(config.get("missing_output", config.get("missing_representation", "NA")))
         global_missing = normalize_missing_map(config.get("missing_tokens"), config.get("missing_values"), config.get("missing_codes"))
         for field in list(original):
             rule = self.field_rule(config, field)
@@ -667,6 +734,15 @@ class Engine:
             token = self.missing_token(raw, mapping)
             if token is not None or (raw is None or (isinstance(raw, str) and not raw.strip())):
                 category = mapping.get(token or "", "entry_missing" if raw is None or not str(raw).strip() else "unclassified_missing")
+                if category not in MISSING_CATEGORIES:
+                    self.issue("rule_unresolved", f"Unknown missing category {category} for {field}", record_id=audit["record_id"], field=field)
+                missing_output, missing_mode = self.missing_output_policy(config, field)
+                if missing_mode == "reject":
+                    cleaned[field] = raw
+                    self.add_change(audit, config, field, "flag_missing_representation_conflict",
+                        f"Source token {raw!r} has category {category}, but the ambiguous numeric missing representation is contract-incompatible; original retained",
+                        "review_required", rule="missing_output_contract_guard", missing_category=category, source_token=raw)
+                    continue
                 cleaned[field] = missing_output
                 change = self.add_change(audit, config, field, "classify_missing",
                     f"Source token {raw!r} classified as {category}; no value imputed", "missing",
@@ -675,8 +751,6 @@ class Engine:
                 self.missingness.append({"table_id": audit["table_id"], "record_id": audit["record_id"], "field": field,
                     "source_locator": audit["source"]["locator"], "original_value": raw, "normalized_value": missing_output,
                     "category": category, "reason": change["reason"], "change_id": change["change_id"]})
-                if category not in MISSING_CATEGORIES:
-                    self.issue("rule_unresolved", f"Unknown missing category {category} for {field}", record_id=audit["record_id"], field=field)
                 continue
             if isinstance(raw, str) and raw.strip().upper() in ("ND", "NA", "N/A", "NULL", "NONE", "-999"):
                 self.issue("rule_unresolved", f"Potential missing/sentinel token {raw!r} in {field} lacks a dictionary/workorder mapping; original retained",
@@ -705,10 +779,15 @@ class Engine:
                                     rule="field_text_normalization", mapping={str(raw): new})
 
     def process_numeric(self, audit: dict[str, Any], config: dict[str, Any], field: str, rule: dict[str, Any], raw: Any) -> None:
-        missing_output = str(config.get("missing_output", config.get("missing_representation", "NA")))
         try:
             value = parse_decimal(raw)
         except (InvalidOperation, ValueError) as exc:
+            missing_output, missing_mode = self.missing_output_policy(config, field)
+            if missing_mode == "reject":
+                self.add_change(audit, config, field, "flag_invalid_numeric_representation_conflict",
+                    f"Numeric parsing failed ({exc}), but the configured missing representation is ambiguous and contract-incompatible; original retained",
+                    "review_required", rule="missing_output_contract_guard", missing_category="invalid_source")
+                return
             audit["cleaned_record"][field] = missing_output
             change = self.add_change(audit, config, field, "invalidate_unparseable_numeric",
                 f"Numeric parsing failed ({exc}); original retained in audit and no replacement imputed", "invalid_source",
@@ -781,6 +860,12 @@ class Engine:
                         "flagged_retained", rule="explicit_QC_range", qc_flag=flag)
                     continue
                 if action in ("invalid", "mark_invalid", "invalidate", "invalid_source"):
+                    missing_output, missing_mode = self.missing_output_policy(config, field)
+                    if missing_mode == "reject":
+                        self.add_change(audit, config, field, "qc_review",
+                            f"Explicit hard QC {bound_name} declares the value invalid, but the configured numeric missing representation is contract-incompatible; converted value retained for review",
+                            "review_required", rule="missing_output_contract_guard", qc_flag=flag, missing_category="invalid_source")
+                        break
                     audit["cleaned_record"][field] = missing_output
                     change = self.add_change(audit, config, field, "invalidate_qc",
                         f"Explicit hard QC {bound_name} declares the source value invalid; no replacement imputed", "invalid_source",
@@ -1020,6 +1105,9 @@ class Engine:
     def assemble_outputs(self) -> None:
         all_fields = ["table_id", "record_id"]
         for table in self.table_manifest:
+            id_column = table.get("lineage", {}).get("internal_id_column", "record_id")
+            if id_column not in all_fields:
+                all_fields.append(id_column)
             for field in table["headers"]:
                 if field not in all_fields:
                     all_fields.append(field)
@@ -1027,7 +1115,7 @@ class Engine:
         table_by_id = {item["table_id"]: item for item in self.table_manifest}
         for audit in self.audits:
             table = table_by_id[audit["table_id"]]
-            id_column = "record_id" if "record_id" not in table["headers"] else "_clean_record_id"
+            id_column = table.get("lineage", {}).get("internal_id_column", "record_id")
             row = {"table_id": audit["table_id"], "record_id": audit["record_id"]}
             for field in table["headers"]:
                 row[field] = audit["cleaned_record"].get(field)
@@ -1041,7 +1129,7 @@ class Engine:
                 self.final_rows.append(row)
 
     def make_quality(self) -> dict[str, Any]:
-        retained_ids = {item["record_id"] for item in self.final_rows}
+        retained_ids = {item["record_id"] for item in self.audits if item.get("row_status") != "excluded"}
         retained_missing = [item for item in self.missingness if item["record_id"] in retained_ids]
         field_stats: dict[tuple[str, str], dict[str, Any]] = {}
         for table in self.table_manifest:
@@ -1153,9 +1241,12 @@ class Engine:
                     self.issue("contract_write_conflict", f"Agent override cannot replace deterministic field {key}")
                 elif key not in properties:
                     self.issue("contract_closed", f"Override field {key} is absent from the actual output_contract")
-                elif not valid_json_type(item, properties[key]):
-                    self.issue("contract_type_error", f"Override field {key} has the wrong JSON type")
                 else:
+                    schema_errors = validate_json_schema(item, properties[key], key)
+                    for error in schema_errors:
+                        self.issue("contract_type_error", f"Override field {error}")
+                    # Retain the actual invalid value for independent diagnosis, but
+                    # the issues above and recursive verifier prevent false success.
                     self.overrides[key] = item
         except Exception as exc:
             self.issue("contract_type_error", f"Cannot read result_overrides.json: {exc}")
@@ -1296,8 +1387,10 @@ def finalize(input_root: Path, work: Path, output: Path) -> int:
         for key, schema in properties.items():
             if key in required and candidate.get(key) is None:
                 raise ValueError(f"Required field {key} remains empty")
-            if key in candidate and not valid_json_type(candidate[key], schema):
-                raise ValueError(f"Field {key} has a non-contract JSON type")
+            if key in candidate:
+                schema_errors = validate_json_schema(candidate[key], schema, key)
+                if schema_errors:
+                    raise ValueError("Contract validation failed: " + "; ".join(schema_errors))
         review_path = output / "review_required.json"
         review = load_json(review_path) if review_path.is_file() else []
         resolved_fields = set(engine.overrides)
