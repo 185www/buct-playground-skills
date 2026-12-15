@@ -1,0 +1,28 @@
+{
+  "case_id": "minimal-synthetic-example",
+  "description": "Minimal synthetic example only; not scientific data or a contest answer.",
+  "file_name": "example.tiff",
+  "format": "TIFF",
+  "physical_size": {"width": 60, "height": 45, "unit": "mm"},
+  "dpi": 120,
+  "color_mode": "RGB",
+  "compression": "LZW",
+  "transparent": false,
+  "line_width": {"min": 0.5, "unit": "pt"},
+  "max_file_size": "2 MiB",
+  "timeout_seconds": 60,
+  "output_contract": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["case_id", "status", "artwork", "preflight", "sources", "uncertainty", "change_records"],
+    "properties": {
+      "case_id": {"type": "string", "const": "minimal-synthetic-example"},
+      "status": {"type": "string", "enum": ["complete", "failed"]},
+      "artwork": {"type": "string"},
+      "preflight": {"type": "string"},
+      "sources": {"type": "array", "items": {"type": "string"}},
+      "uncertainty": {"type": "array", "items": {"type": "string"}},
+      "change_records": {"type": "array", "items": {"type": "string"}}
+    }
+  }
+}
