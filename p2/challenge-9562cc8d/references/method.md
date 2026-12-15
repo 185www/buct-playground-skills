@@ -16,15 +16,16 @@ Every source receives a SHA-256 hash. Each observation receives its source ident
 
 - Numeric parsing occurs only when every non-missing value is parseable after trimming and thousands-separator removal. Datetime parsing requires a date/time-like column name and at least 80% parseable values. Every conversion is recorded.
 - Exact duplicates and 1.5×IQR outliers are counted and retained by default. `duplicate_policy: "drop_exact"` is the only supported removal and must be explicitly specified; no duplicate averaging occurs.
-- Missing rows are excluded separately for each figure using only that figure's required columns. The accounting identity is `rows_after_filter = plotted_rows + excluded_missing_rows`; source row identifiers are retained for excluded rows.
-- A figure never applies a global `dropna`, silently removes extremes, or replaces a raw distribution with its mean.
-- Empty inputs and empty query results produce `no_data`, not a blank successful PNG.
+- Missing rows and nonfinite numeric values (`+inf/-inf`) are excluded separately for each figure using only that figure's required columns. Missing has precedence, making the two exclusion categories mutually exclusive. The accounting identity is `rows_after_filter = plotted_rows + excluded_missing_rows + excluded_nonfinite_rows`; source row identifiers, per-column reasons, and groups left with no finite complete observation are retained.
+- Numeric profiles use finite observations for `finite`, examples, extrema, quantiles, IQR fences, and outlier counts, while separately reporting `missing`, `nonmissing`, and `nonfinite`. Raw/source and cleaned CSV snapshots retain the original nonfinite values for audit; no nonfinite number enters plot-data or aggregate statistics.
+- A figure never applies a global `dropna`, silently removes extremes, or replaces a raw distribution with its mean. Finite group `n`, means/intervals, mapping, plot-data, legends, captions, and result statistics derive from the same filtered rows.
+- Empty inputs and empty query results produce `no_data`, not a blank successful PNG. A non-empty table with no finite complete observations for the requested figure produces `partial`; both `run` and `verify` then return exit code 2.
 
 ## Figure selection
 
 | Data design and intent | Default encoding | Reason and important limits |
 |---|---|---|
-| Continuous value by unordered group | Raw points + group mean and 95% CI; points have deterministic horizontal separation | Preserves distributions and group sample sizes. Point/interval position avoids bar-length distortion. More than 30 groups requires explicit task-justified filtering/panels. |
+| Continuous value by unordered group | Raw points + group mean and 95% CI; deterministic horizontal separation leaves a central gap around the mean, including n=1 and odd-n groups | Preserves distributions and group sample sizes without hiding a raw point at the mean's exact coordinates. Point/interval position avoids bar-length distortion. More than 30 groups requires explicit task-justified filtering/panels. |
 | Ordered time + numeric value | Chronologically ordered line, with color + marker + line style for each series | Time is not treated as an unordered category. Repeated time or time-group keys are explicitly averaged with intervals and source rows retained. |
 | One continuous variable | Histogram; individual points when any plotted group has n<5 | Shows the distribution rather than substituting a mean. Histogram bins and all source-row memberships are saved. |
 | Two continuous variables | Complete-pair scatter; optional categorical color/marker or continuous viridis color scale | No causal or fitted relationship is implied. Continuous color uses the observed range and low-to-high direction. |
@@ -50,9 +51,9 @@ The default is PNG at 300 dpi plus SVG. `output_contract` can require PDF, physi
 
 Exports are written to a unique temporary work directory, validated, and atomically moved to `/app/output/figures`. Existing target files are removed before each attempted format. A failed format is absent from the successful export list, while earlier real formats are retained. `verify` checks hashes and freshness so stale PNG/PDF files cannot be reported as current successes.
 
-Automatic visual audits cover available glyph support, actual CJK font assignment, canvas text bounds, active tick collisions, ordered legend labels, actual artist color/marker/linestyle/counts, and bar baselines. They do not prove aesthetic or publication quality. The Agent must view the final PNG and, when PDF is produced, a rendered PDF preview at the intended physical width. Record any unavailable viewing tool or unresolved issue honestly.
+Automatic visual audits cover available glyph support, actual CJK font assignment, canvas text bounds, active tick collisions, ordered legend labels, actual legend/point/line/error-bar/filled-artist intersections, minimum font size, actual artist color/marker/linestyle/counts, and bar baselines. Long comparison tick labels are wrapped without dropping characters; point-comparison legends are outside the axes, with one to three columns according to label length and group count. Tick or legend/data collisions make the figure and run `partial`. These checks do not prove aesthetic or publication quality, and a partial PNG is not automatically a visual pass. The Agent must view the final PNG and applicable SVG/PDF renderings at the intended physical width. Record any unavailable viewing tool, renderer-specific limitation, or unresolved issue honestly.
 
-`verify` additionally recomputes comparison statistics from the archived cleaned data and compares mapping, aggregate and raw-observation plot-data, `result.statistics`, caption denominators, SD/SE/CI definitions, raw y values, and source rows. This detects synchronized edits to mapping and plot-data that disagree with the source snapshot.
+`verify` additionally recomputes comparison statistics from the archived cleaned data using the same finite-case rule and compares mapping, aggregate and raw-observation plot-data, available `result.statistics`, caption denominators, SD/SE/CI definitions, raw y values, and source rows. This detects synchronized edits to mapping and plot-data that disagree with the source snapshot. All generated JSON is written with nonfinite serialization disabled; verification rejects `Infinity`, `-Infinity`, `NaN`, and overflow-derived nonfinite numbers.
 
 ## Resolved specification
 
@@ -89,13 +90,17 @@ The example is schematic and synthetic, not an official answer. Other figure typ
 
 ## Output contract and statuses
 
-`result.json` projects every field present in the actual `case.json.output_contract`. Standard aliases bind to script-owned values for case ID, status, figures, captions, statistics, sources, uncertainty, change records, checks, plot-data, and environment. Unknown fields remain null with an explicit uncertainty rather than receiving invented content. The required `case_id`, `status`, `sources`, `uncertainty`, and `change_records` are always present.
+`result.json` is constructed by recursively projecting every field declared in the actual `case.json.output_contract`. Both compact `fields` and JSON-Schema `properties` are supported, including nested objects and array `items`. Standard aliases bind to script-owned values for case ID, status, figures, captions, statistics, sources, uncertainty, change records, checks, plot-data, and environment. Exact-name custom fields can retain a legal value supplied in `case.json`, including a non-empty `custom_note`.
 
-- `complete`: every requested figure was attempted and passed required exports/checks.
-- `partial`: at least one requested figure, required analysis, or export failed, or the figure list was truncated by the bound. Real earlier artifacts remain available.
+For `additionalProperties: false`, the projected result contains only declared properties at that object, with no subsequent merge of the working context. `quality/inspection.json` archives the contract and `quality/contract-validation.json` records unpopulated fields and required-field paths. Optional unknown fields remain null without inventing narrative; open contracts also identify them in `uncertainty`. Required unpopulated fields force `partial` consistently for `run` and `verify`. `verify` independently checks nested required fields, basic types, array items, and every closed object's exact key set; deliberate nested extra properties are rejected.
+
+Without a closed contract, the full evidence context remains available, including `case_id`, `status`, `sources`, `uncertainty`, and `change_records`.
+
+- `complete`: every requested figure and required analysis/export was completed and passed checks. Explicitly accounted missing/nonfinite exclusions do not by themselves prevent a legal finite-only figure from being complete.
+- `partial`: at least one requested figure, required analysis/export, or required contract field is unmet, a visual collision remains, or the figure list was truncated by the bound. Real earlier artifacts remain available.
 - `no_data`: no readable non-empty source/query could support a figure.
 
-The run writes a partial `result.json` before rendering and checkpoints after every figure. The hard default is six figures, with fixed seed 20261214. Do not manually overwrite computed statistics or captions. Re-run from a corrected specification instead.
+The run writes a partial `result.json` before rendering and checkpoints after every figure. `run` and `verify` return 0 only for `complete`, otherwise 2. The hard default is six figures, with fixed seed 20261214. Do not manually overwrite computed statistics or captions. Re-run from a corrected specification instead.
 
 ## Dependencies and reproducibility
 

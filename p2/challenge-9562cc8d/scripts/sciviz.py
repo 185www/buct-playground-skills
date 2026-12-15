@@ -57,11 +57,16 @@ def json_safe(value: Any) -> Any:
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(json_safe(payload), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # json_safe removes accidental nonfinite values; allow_nan=False makes the
+    # strict-JSON guarantee fail closed rather than emitting Infinity/NaN.
+    path.write_text(json.dumps(json_safe(payload), ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    def reject_constant(token: str) -> None:
+        raise DataError(f"Non-standard JSON numeric constant {token} in {path}")
+
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_constant)
 
 
 def sha256_file(path: Path) -> str:
@@ -327,16 +332,30 @@ def profile_table(table: TableData, cleaned: pd.DataFrame, units: dict[str, str]
             "unique_nonmissing": int(nonmissing.nunique()),
             "examples": [json_safe(value) for value in nonmissing.iloc[:3].tolist()],
         }
-        if inferred == "numeric" and not nonmissing.empty:
-            q1, q3 = nonmissing.quantile([0.25, 0.75])
-            iqr = q3 - q1
-            lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+        if inferred == "numeric":
+            numeric = pd.to_numeric(series, errors="coerce")
+            numeric_values = numeric.to_numpy(dtype=float, na_value=np.nan)
+            finite_mask = pd.Series(series.notna().to_numpy() & np.isfinite(numeric_values), index=series.index)
+            nonfinite_mask = series.notna() & ~finite_mask
+            finite = numeric.loc[finite_mask].astype(float)
             record.update({
-                "min": json_safe(nonmissing.min()), "median": json_safe(nonmissing.median()), "max": json_safe(nonmissing.max()),
-                "iqr_outliers_retained": int(((nonmissing < lower) | (nonmissing > upper)).sum()),
-                "iqr_fence": [json_safe(lower), json_safe(upper)],
-                "nonpositive": int((nonmissing <= 0).sum()),
+                "finite": int(finite_mask.sum()),
+                "nonfinite": int(nonfinite_mask.sum()),
+                "unique_finite": int(finite.nunique()),
+                "examples": [json_safe(value) for value in finite.iloc[:3].tolist()],
             })
+            if not finite.empty:
+                q1, q3 = finite.quantile([0.25, 0.75])
+                iqr = q3 - q1
+                lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+                record.update({
+                    "min": json_safe(finite.min()), "median": json_safe(finite.median()), "max": json_safe(finite.max()),
+                    "iqr_outliers_retained": int(((finite < lower) | (finite > upper)).sum()),
+                    "iqr_fence": [json_safe(lower), json_safe(upper)],
+                    "nonpositive": int((finite <= 0).sum()),
+                })
+            else:
+                record.update({"min": None, "median": None, "max": None, "iqr_outliers_retained": 0, "iqr_fence": [None, None], "nonpositive": 0})
         columns.append(record)
     return {
         "table_id": table.table_id,
@@ -445,28 +464,73 @@ def apply_filters(frame: pd.DataFrame, filters: list[dict[str, Any]] | None) -> 
     return result, records
 
 
-def complete_cases(frame: pd.DataFrame, columns: list[str]) -> tuple[pd.DataFrame, dict[str, Any]]:
+def complete_cases(frame: pd.DataFrame, columns: list[str], category: str | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Return figure-required complete cases with finite numeric measurements.
+
+    Missing and nonfinite exclusion categories are mutually exclusive: a row with
+    any missing required field is counted as missing first. Nonfinite counts then
+    apply to rows without missing required fields. Source snapshots remain unchanged.
+    """
     missing_columns = [column for column in columns if column not in frame.columns]
     if missing_columns:
         raise DataError(f"Columns not found: {missing_columns}")
-    mask = frame[columns].notna().all(axis=1)
-    excluded = frame.loc[~mask]
-    reasons: dict[str, int] = {}
+    missing_mask = frame[columns].isna().any(axis=1)
+    nonfinite_masks: dict[str, pd.Series] = {}
     for column in columns:
-        count = int(excluded[column].isna().sum())
-        if count:
-            reasons[column] = count
+        series = frame[column]
+        if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+            numeric = pd.to_numeric(series, errors="coerce")
+            values = numeric.to_numpy(dtype=float, na_value=np.nan)
+            nonfinite_masks[column] = pd.Series(series.notna().to_numpy() & ~np.isfinite(values), index=frame.index)
+    if nonfinite_masks:
+        any_nonfinite = pd.concat(nonfinite_masks.values(), axis=1).any(axis=1)
+    else:
+        any_nonfinite = pd.Series(False, index=frame.index)
+    nonfinite_only_mask = any_nonfinite & ~missing_mask
+    valid_mask = ~(missing_mask | any_nonfinite)
+    excluded = frame.loc[~valid_mask]
+    missing_by_column = {
+        column: int(frame.loc[missing_mask, column].isna().sum())
+        for column in columns if int(frame.loc[missing_mask, column].isna().sum())
+    }
+    nonfinite_by_column = {
+        column: int((mask & nonfinite_only_mask).sum())
+        for column, mask in nonfinite_masks.items() if int((mask & nonfinite_only_mask).sum())
+    }
     accounting = {
         "rows_after_filter": int(len(frame)),
-        "plotted_rows": int(mask.sum()),
-        "excluded_missing_rows": int((~mask).sum()),
-        "missing_by_column": reasons,
+        "plotted_rows": int(valid_mask.sum()),
+        "excluded_rows": int((~valid_mask).sum()),
+        "excluded_missing_rows": int(missing_mask.sum()),
+        "excluded_nonfinite_rows": int(nonfinite_only_mask.sum()),
+        "missing_by_column": missing_by_column,
+        "nonfinite_by_column": nonfinite_by_column,
         "excluded_source_rows": excluded[ROW_ID].astype(int).tolist(),
-        "identity": "rows_after_filter = plotted_rows + excluded_missing_rows",
+        "excluded_missing_source_rows": frame.loc[missing_mask, ROW_ID].astype(int).tolist(),
+        "excluded_nonfinite_source_rows": frame.loc[nonfinite_only_mask, ROW_ID].astype(int).tolist(),
+        "exclusion_precedence": "missing required field first; nonfinite numeric field second",
+        "identity": "rows_after_filter = plotted_rows + excluded_missing_rows + excluded_nonfinite_rows",
     }
-    if accounting["rows_after_filter"] != accounting["plotted_rows"] + accounting["excluded_missing_rows"]:
+    if category:
+        if category not in columns:
+            raise DataError(f"Accounting category {category!r} must be a figure-required column.")
+        all_categories = frame.loc[frame[category].notna(), category].drop_duplicates().tolist()
+        valid = frame.loc[valid_mask]
+        fully_excluded = [value for value in all_categories if not bool((valid[category] == value).any())]
+
+        def excluded_category_value(value: Any) -> Any:
+            if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+                return str(value)
+            return json_safe(value)
+
+        accounting.update({
+            "groups_before_exclusion": int(len(all_categories)),
+            "groups_plotted": int(valid[category].nunique(dropna=True)),
+            "groups_fully_excluded": [excluded_category_value(value) for value in fully_excluded],
+        })
+    if accounting["rows_after_filter"] != accounting["plotted_rows"] + accounting["excluded_missing_rows"] + accounting["excluded_nonfinite_rows"]:
         raise AssertionError("Observation accounting mismatch")
-    return frame.loc[mask].copy(), accounting
+    return frame.loc[valid_mask].copy(), accounting
 
 
 def group_statistics(frame: pd.DataFrame, group: str, value: str, error: str = "95% CI") -> pd.DataFrame:
@@ -648,47 +712,179 @@ def _empty_for_type(descriptor: Any) -> Any:
     return None
 
 
-def project_output_contract(contract: Any, context: dict[str, Any]) -> tuple[Any, list[str]]:
-    missing: list[str] = []
+def output_contract_closed(contract: Any) -> bool:
+    return isinstance(contract, dict) and contract.get("additionalProperties") is False
 
-    def project(node: Any, key: str | None, trail: str) -> Any:
-        normalized = re.sub(r"[^a-z0-9]", "", (key or "").lower())
-        aliases = {
-            "caseid": "case_id", "status": "status", "sources": "sources", "provenance": "sources",
-            "uncertainty": "uncertainty", "uncertainties": "uncertainty", "limitations": "uncertainty",
-            "changerecords": "change_records", "changes": "change_records", "changelog": "change_records",
-            "figures": "figures", "plots": "figures", "charts": "figures", "captions": "captions",
-            "figurecaptions": "captions", "checks": "checks", "qualitychecks": "checks",
-            "plotdata": "plot_data", "statistics": "statistics", "statisticalresults": "statistics",
-            "analysisresults": "statistics", "results": "statistics", "environment": "environment",
-        }
-        if key is not None:
-            target = aliases.get(normalized)
-            if target is None:
-                target = next((name for name in context if re.sub(r"[^a-z0-9]", "", name.lower()) == normalized), None)
-            if target is not None:
-                return context[target]
+
+def nonfinite_json_paths(value: Any, trail: str = "$") -> list[str]:
+    """Locate nonfinite numbers, including overflow such as JSON 1e999."""
+    if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+        return [trail]
+    if isinstance(value, dict):
+        return [path for key, item in value.items() for path in nonfinite_json_paths(item, f"{trail}.{key}")]
+    if isinstance(value, list):
+        return [path for index, item in enumerate(value) for path in nonfinite_json_paths(item, f"{trail}[{index}]")]
+    return []
+
+
+def project_output_contract(contract: Any, context: dict[str, Any]) -> tuple[Any, list[str], list[str]]:
+    """Project declared fields recursively, retaining only schema-owned values.
+
+    `fields` (the challenge's compact form) and JSON-Schema `properties` are both
+    supported. Nested closed objects and array items are projected rather than
+    receiving an unfiltered context dictionary.
+    """
+    missing: list[str] = []
+    required_missing: list[str] = []
+    unset = object()
+    aliases = {
+        "caseid": "case_id", "status": "status", "sources": "sources", "provenance": "sources",
+        "uncertainty": "uncertainty", "uncertainties": "uncertainty", "limitations": "uncertainty",
+        "changerecords": "change_records", "changes": "change_records", "changelog": "change_records",
+        "figures": "figures", "plots": "figures", "charts": "figures", "captions": "captions",
+        "figurecaptions": "captions", "checks": "checks", "qualitychecks": "checks",
+        "plotdata": "plot_data", "statistics": "statistics", "statisticalresults": "statistics",
+        "analysisresults": "statistics", "results": "statistics", "environment": "environment",
+    }
+
+    def resolve(key: str | None, source: Any) -> Any:
+        if source is not unset:
+            return source
+        if key is None:
+            return unset
+        normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+        target = aliases.get(normalized)
+        if target is None:
+            target = next((name for name in context if re.sub(r"[^a-z0-9]", "", name.lower()) == normalized), None)
+        return context[target] if target is not None else unset
+
+    def note_missing(trail: str, required: bool) -> None:
+        missing.append(trail)
+        if required:
+            required_missing.append(trail)
+
+    def project(node: Any, key: str | None, trail: str, source: Any = unset, required: bool = False) -> Any:
+        if isinstance(node, dict) and node.get("required") is True:
+            required = True
+        if isinstance(node, dict) and "value" in node and len(node) <= 3:
+            value = node["value"]
+            if value is None:
+                note_missing(trail, required)
+            return value
+        value = resolve(key, source)
         if isinstance(node, dict):
-            if "value" in node and len(node) <= 3:
-                return node["value"]
             fields = node.get("fields", node.get("properties"))
             if isinstance(fields, dict):
-                return {name: project(descriptor, name, f"{trail}.{name}") for name, descriptor in fields.items()}
+                parent = value if isinstance(value, dict) else {}
+                required_names = node.get("required", []) if isinstance(node.get("required", []), list) else []
+                projected = {}
+                for name, descriptor in fields.items():
+                    child_source = parent[name] if name in parent else unset
+                    projected[name] = project(descriptor, name, f"{trail}.{name}", child_source, name in required_names)
+                return projected
             if isinstance(fields, list):
-                return {str(name): project({}, str(name), f"{trail}.{name}") for name in fields}
-            if any(keyword in node for keyword in ("type", "description", "required", "format")):
-                missing.append(trail)
+                parent = value if isinstance(value, dict) else {}
+                required_names = node.get("required", []) if isinstance(node.get("required", []), list) else []
+                projected = {}
+                for name in fields:
+                    name = str(name)
+                    child_source = parent[name] if name in parent else unset
+                    projected[name] = project({}, name, f"{trail}.{name}", child_source, name in required_names)
+                return projected
+            kind = node.get("type")
+            if kind == "object" and node.get("additionalProperties") is False:
+                # With no declared properties, the only legal closed object is {}.
+                # Project before returning a source value; this also applies to array items.
+                if value is unset or value is None:
+                    note_missing(trail, required)
+                elif not isinstance(value, dict):
+                    note_missing(f"{trail} (expected object)", required)
+                return {}
+            if kind in {"array", "list"}:
+                if value is unset or value is None:
+                    note_missing(trail, required)
+                    return []
+                if not isinstance(value, list):
+                    note_missing(f"{trail} (expected array)", required)
+                    return []
+                items = node.get("items")
+                if isinstance(items, dict):
+                    return [project(items, None, f"{trail}[{index}]", item) for index, item in enumerate(value)]
+                return value
+            if value is not unset and value is not None:
+                return value
+            if value is None or any(keyword in node for keyword in ("type", "description", "required", "format")) or key is not None:
+                note_missing(trail, required)
                 return _empty_for_type(node)
             return {name: project(descriptor, name, f"{trail}.{name}") for name, descriptor in node.items()}
         if isinstance(node, list):
             if all(isinstance(item, str) for item in node):
                 return {item: project({}, item, f"{trail}.{item}") for item in node}
-            missing.append(trail)
+            note_missing(trail, required)
             return []
+        if value is not unset and value is not None:
+            return value
         if key is not None:
-            missing.append(trail)
+            note_missing(trail, required)
             return _empty_for_type(node)
         return node
 
     result = project(contract, None, "output_contract")
-    return result, sorted(set(missing))
+    return result, sorted(set(missing)), sorted(set(required_missing))
+
+
+def validate_output_contract(payload: Any, contract: Any) -> tuple[list[str], list[str]]:
+    """Recursively check required fields, types, array items, and closed objects."""
+    errors: list[str] = []
+    required_missing: list[str] = []
+
+    def visit(value: Any, node: Any, trail: str) -> None:
+        if not isinstance(node, dict):
+            return
+        fields = node.get("fields", node.get("properties"))
+        if isinstance(fields, (dict, list)):
+            if not isinstance(value, dict):
+                errors.append(f"{trail}: expected object, observed {type(value).__name__}")
+                return
+            names = set(fields) if isinstance(fields, dict) else {str(item) for item in fields}
+            if node.get("additionalProperties") is False:
+                for name in sorted(set(value) - names):
+                    errors.append(f"{trail}: additional property is not allowed: {name}")
+            required = node.get("required", []) if isinstance(node.get("required", []), list) else []
+            for name in required:
+                if name not in value or value[name] is None:
+                    required_missing.append(f"{trail}.{name}")
+                    errors.append(f"{trail}.{name}: required field is missing or null")
+            if isinstance(fields, dict):
+                for name, descriptor in fields.items():
+                    if name in value and value[name] is not None:
+                        visit(value[name], descriptor, f"{trail}.{name}")
+            return
+        kind = node.get("type")
+        if value is None:
+            return
+        if kind in {"array", "list"}:
+            if not isinstance(value, list):
+                errors.append(f"{trail}: expected array, observed {type(value).__name__}")
+                return
+            if isinstance(node.get("items"), dict):
+                for index, item in enumerate(value):
+                    visit(item, node["items"], f"{trail}[{index}]")
+        elif kind == "object":
+            if not isinstance(value, dict):
+                errors.append(f"{trail}: expected object, observed {type(value).__name__}")
+            elif node.get("additionalProperties") is False:
+                for name in sorted(value):
+                    errors.append(f"{trail}: additional property is not allowed: {name}")
+        elif kind == "string" and not isinstance(value, str):
+            errors.append(f"{trail}: expected string, observed {type(value).__name__}")
+        elif kind == "boolean" and not isinstance(value, bool):
+            errors.append(f"{trail}: expected boolean, observed {type(value).__name__}")
+        elif kind in {"number", "integer"}:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                errors.append(f"{trail}: expected finite {kind}, observed {value!r}")
+            elif kind == "integer" and not float(value).is_integer():
+                errors.append(f"{trail}: expected integer, observed {value!r}")
+
+    visit(payload, contract, "output_contract")
+    return sorted(set(errors)), sorted(set(required_missing))

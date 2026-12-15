@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 import traceback
+import textwrap
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,8 +44,9 @@ from sciviz import (
     auto_specification, axis_label, check_log_values, column_unit,
     complete_cases, correlation_statistic, dataframe_hash, discover_tables,
     extract_units, group_statistics, infer_clean_frame, json_safe,
-    perform_inference, profile_table, project_output_contract, read_json,
-    sha256_file, stable_seed, time_statistics, write_json,
+    nonfinite_json_paths, output_contract_closed, perform_inference, profile_table,
+    project_output_contract, read_json, sha256_file, stable_seed, time_statistics,
+    validate_output_contract, write_json,
 )
 
 PALETTE = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#F0E442", "#000000"]
@@ -137,6 +139,7 @@ def inspect_inputs(input_dir: Path, work: Path) -> dict[str, Any]:
         "case_id": case.get("case_id", case.get("id")),
         "case_sha256": sha256_file(input_dir / "case.json"),
         "task_sha256": sha256_file(input_dir / "task.md"),
+        "output_contract": case.get("output_contract", {}),
         "sources": sources,
         "profiles": profiles,
         "unit_map": units,
@@ -276,6 +279,28 @@ def finish_axis(axis: Any, specification: dict[str, Any]) -> None:
     axis.spines[["top", "right"]].set_visible(False)
 
 
+def place_comparison_legend(figure: Any, axis: Any, build: BuildResult, group: str, error: str, group_labels: list[str]) -> None:
+    if not build.expected_series:
+        return
+    handles = [Line2D([0], [0], color=item["color"], marker=item["marker"], linestyle="none", markersize=6, label=item["label"]) for item in build.expected_series]
+    title = f"{group}; points: observations\nlarge mark: mean ± {error}"
+    long_labels = max((len(label) for label in group_labels), default=0) > 12
+    if len(build.expected_series) > 4 or long_labels:
+        columns = 1 if len(build.expected_series) <= 3 else 2 if len(build.expected_series) <= 12 else 3
+        figure.legend(handles=handles, title=title, loc="outside upper center", ncols=columns, fontsize=8, title_fontsize=8, frameon=False)
+    else:
+        axis.legend(handles=handles, title=title, loc="upper left", bbox_to_anchor=(1.02, 1.0), borderaxespad=0, fontsize=8, title_fontsize=8, frameon=False)
+
+
+def comparison_tick_labels(group_labels: list[str]) -> tuple[list[str], bool]:
+    if max((len(label) for label in group_labels), default=0) <= 12:
+        return group_labels, len(group_labels) > 6
+    # Wrapping preserves every character while keeping adjacent categories apart.
+    # The lower bound avoids single-character fragments for denser comparisons.
+    width = max(8, min(28, int(84 / max(1, len(group_labels)))))
+    return [textwrap.fill(label, width=width, break_long_words=True, break_on_hyphens=False) for label in group_labels], False
+
+
 def category_labels(values: list[Any]) -> list[str]:
     counts: dict[str, int] = {}
     for value in values:
@@ -289,26 +314,43 @@ def category_labels(values: list[Any]) -> list[str]:
     return labels
 
 
-def separation_offsets(values: Any, seed: int, width: float = 0.2) -> np.ndarray:
+def separation_offsets(values: Any, seed: int, width: float = 0.2, avoid_central: bool = False) -> np.ndarray:
     numeric = np.asarray(values, dtype=float)
     count = len(numeric)
     if count <= 1:
+        if count == 1 and avoid_central:
+            return np.array([(-1 if seed % 2 else 1) * width * 0.75])
         return np.zeros(count)
     if count <= 15:
         order = np.argsort(numeric, kind="stable")
         offsets = np.empty(count, dtype=float)
-        offsets[order] = np.linspace(-width, width, count)
+        if avoid_central and count % 2:
+            # Odd grids otherwise place one raw observation at the exact mean x.
+            # Keep a clear central gap; alternate the extra side deterministically.
+            left_count = count // 2
+            positioned = np.concatenate([
+                np.linspace(-width, -width / 2, left_count),
+                np.linspace(width / 2, width, count - left_count),
+            ])
+            if seed % 2:
+                positioned = -positioned[::-1]
+        else:
+            positioned = np.linspace(-width, width, count)
+        offsets[order] = positioned
         return offsets
-    return np.random.default_rng(seed).uniform(-width, width, count)
+    rng = np.random.default_rng(seed)
+    if avoid_central:
+        return rng.choice(np.array([-1.0, 1.0]), count) * rng.uniform(width / 2, width, count)
+    return rng.uniform(-width, width, count)
 
 
 def build_comparison(frame: pd.DataFrame, specification: dict[str, Any], units: dict[str, str]) -> BuildResult:
     group, value = specification.get("group"), specification.get("value")
     if not group or not value:
         raise DataError("Comparison requires group and value columns.")
-    valid, accounting = complete_cases(frame, [group, value])
+    valid, accounting = complete_cases(frame, [group, value], category=group)
     if valid.empty:
-        raise DataError("Comparison has no complete observations.")
+        raise DataError("Comparison has no finite complete observations.")
     if valid[group].nunique() > 30:
         raise DataError(f"Comparison has {valid[group].nunique()} categories; refusing an overplotted figure. Provide explicit, task-justified filters or panels.")
     error = specification.get("error", "95% CI")
@@ -329,7 +371,7 @@ def build_comparison(frame: pd.DataFrame, specification: dict[str, Any], units: 
         group_value = row["group"]
         subset = valid.loc[valid[group] == group_value]
         if mark == "point":
-            jitter = separation_offsets(subset[value], stable_seed(f"{specification.get('id', 'comparison')}:{type(group_value).__name__}:{group_value}", int(specification.get("seed", 20261214))))
+            jitter = separation_offsets(subset[value], stable_seed(f"{specification.get('id', 'comparison')}:{type(group_value).__name__}:{group_value}", int(specification.get("seed", 20261214))), avoid_central=True)
             raw_artist = axis.scatter(np.full(len(subset), index) + jitter, subset[value].astype(float), s=22, color=color, marker=marker, alpha=0.42, edgecolors="none", zorder=2)
             label = f"{group_labels[index]} (n={int(row['n'])})"
             register_series(build, label, color, marker, raw_artist, observation_count=len(subset))
@@ -360,15 +402,17 @@ def build_comparison(frame: pd.DataFrame, specification: dict[str, Any], units: 
     build.plot_data["marker"] = [MARKERS[index % len(MARKERS)] for index in range(len(groups))]
     if raw_observations:
         build.auxiliary_data["observations"] = pd.DataFrame(raw_observations)
-    axis.set_xticks(positions, group_labels)
-    if len(groups) > 6 or max(len(str(item)) for item in groups) > 12:
+    tick_labels, rotate_ticks = comparison_tick_labels(group_labels)
+    axis.set_xticks(positions, tick_labels)
+    if rotate_ticks:
         plt.setp(axis.get_xticklabels(), rotation=30, ha="right")
+    else:
+        plt.setp(axis.get_xticklabels(), rotation=0, ha="center")
     axis.set_xlabel(group)
     axis.set_ylabel(axis_label(value, units, specification.get("units")))
     apply_panel_title(axis, specification, f"{value} by {group}")
-    if mark == "point" and build.expected_series:
-        handles = [Line2D([0], [0], color=item["color"], marker=item["marker"], linestyle="none", markersize=6, label=item["label"]) for item in build.expected_series]
-        axis.legend(handles=handles, title=f"{group}; points: observations\nlarge mark: mean ± {error}", loc="best", fontsize=8, title_fontsize=8, frameon=False)
+    if mark == "point":
+        place_comparison_legend(figure, axis, build, group, error, group_labels)
     finish_axis(axis, specification)
     inference = perform_inference(valid, group, value, specification.get("inference", {}))
     if inference.get("performed") and len(groups) == 2:
@@ -389,7 +433,7 @@ def build_comparison(frame: pd.DataFrame, specification: dict[str, Any], units: 
     build.mapping = {
         "aggregation": "mean of raw observations per group; duplicates retained unless explicitly changed before this figure",
         "statistics": stats.to_dict(orient="records"),
-        "x": {"column": group, "encoding": "categorical position", "label": axis.get_xlabel()},
+        "x": {"column": group, "encoding": "categorical position", "label": axis.get_xlabel(), "source_category_labels": group_labels, "display_tick_labels": [text.get_text() for text in axis.get_xticklabels()]},
         "y": {"column": value, "encoding": "observation position and mean position; bar length only when mark=bar", "label": axis.get_ylabel(), "scale": "log" if specification.get("log_y") else "linear", "limits": list(axis.get_ylim())},
         "color_shape": "group; redundant color and marker mapping", "legend": build.expected_series,
         "error_interval": {"definition": error, "source_columns": ["error_low", "error_high"], "n_source": "n"},
@@ -406,9 +450,9 @@ def build_time(frame: pd.DataFrame, specification: dict[str, Any], units: dict[s
     if not time_column or not value:
         raise DataError("Time plot requires time and value columns.")
     needed = [time_column, value] + ([group] if group else [])
-    valid, accounting = complete_cases(frame, needed)
+    valid, accounting = complete_cases(frame, needed, category=group)
     if valid.empty:
-        raise DataError("Time plot has no complete observations.")
+        raise DataError("Time plot has no finite complete observations.")
     if group and valid[group].nunique() > 8:
         raise DataError("Time plot supports at most eight explicitly mapped series; use task-justified panels.")
     keys = [time_column] + ([group] if group else [])
@@ -463,9 +507,9 @@ def build_distribution(frame: pd.DataFrame, specification: dict[str, Any], units
     if not value:
         raise DataError("Distribution requires a value column.")
     needed = [value] + ([group] if group else [])
-    valid, accounting = complete_cases(frame, needed)
+    valid, accounting = complete_cases(frame, needed, category=group)
     if valid.empty:
-        raise DataError("Distribution has no non-missing values.")
+        raise DataError("Distribution has no finite non-missing values.")
     if group and valid[group].nunique() > 6:
         raise DataError("Distribution supports at most six groups without task-justified panels.")
     figure, axis = base_figure(specification)
@@ -530,9 +574,9 @@ def build_correlation(frame: pd.DataFrame, specification: dict[str, Any], units:
     if not x or not y:
         raise DataError("Correlation requires x and y columns.")
     needed = [x, y] + ([group] if group else [])
-    valid, accounting = complete_cases(frame, needed)
+    valid, accounting = complete_cases(frame, needed, category=group)
     if valid.empty:
-        raise DataError("Correlation has fewer than one complete x/y pair.")
+        raise DataError("Correlation has no finite complete x/y pair.")
     figure, axis = base_figure(specification)
     build = BuildResult(figure, valid[[SOURCE_ID, ROW_ID] + needed].copy(), {}, {})
     color_scale = None
@@ -582,9 +626,9 @@ def build_composition(frame: pd.DataFrame, specification: dict[str, Any], units:
     needed = [category] + ([value] if aggregation != "count" else [])
     if aggregation != "count" and not value:
         raise DataError("Non-count composition requires a value column.")
-    valid, accounting = complete_cases(frame, needed)
+    valid, accounting = complete_cases(frame, needed, category=category)
     if valid.empty:
-        raise DataError("Composition has no complete category rows.")
+        raise DataError("Composition has no finite complete category rows.")
     records: list[dict[str, Any]] = []
     changes: list[dict[str, Any]] = []
     for category_value, subset in valid.groupby(category, sort=False, dropna=True):
@@ -716,6 +760,40 @@ def font_paths_for_text(texts: list[Any], requested_font: str | None = None) -> 
     return paths, sorted(missing)
 
 
+def legend_artist_overlaps(figure: Any, renderer: Any) -> list[str]:
+    """Detect actual legend/data intersections in display coordinates."""
+    legends = [axis.get_legend() for axis in figure.axes if axis.get_legend() is not None]
+    legends += list(figure.legends)
+    collisions: list[str] = []
+    for legend_index, legend in enumerate(legends, start=1):
+        legend_box = legend.get_window_extent(renderer=renderer)
+        padded = matplotlib.transforms.Bbox.from_extents(legend_box.x0 - 4, legend_box.y0 - 4, legend_box.x1 + 4, legend_box.y1 + 4)
+        for axis in figure.axes:
+            for line in axis.lines:
+                if not line.get_visible():
+                    continue
+                path = line.get_path().transformed(line.get_transform())
+                if len(path.vertices) and path.intersects_bbox(padded, filled=False):
+                    collisions.append(f"legend {legend_index} / line {line.get_label()}")
+            for collection in axis.collections:
+                if not collection.get_visible():
+                    continue
+                offsets = np.asarray(collection.get_offsets())
+                if offsets.size:
+                    points = collection.get_offset_transform().transform(offsets.reshape(-1, 2))
+                    if any(padded.contains(float(x), float(y)) for x, y in points):
+                        collisions.append(f"legend {legend_index} / points {collection.get_label()}")
+                elif not isinstance(collection, matplotlib.collections.PathCollection):
+                    for path in collection.get_paths():
+                        transformed = path.transformed(collection.get_transform())
+                        if len(transformed.vertices) and transformed.intersects_bbox(padded, filled=True):
+                            collisions.append(f"legend {legend_index} / filled artist {collection.get_label()}")
+            for patch in axis.patches:
+                if patch.get_visible() and patch.get_window_extent(renderer=renderer).overlaps(padded):
+                    collisions.append(f"legend {legend_index} / patch {patch.get_label()}")
+    return sorted(set(collisions))[:30]
+
+
 def visual_audit(figure: Any, dpi: int, requested_font: str | None = None) -> dict[str, Any]:
     figure.canvas.draw()
     renderer = figure.canvas.get_renderer()
@@ -749,7 +827,10 @@ def visual_audit(figure: Any, dpi: int, requested_font: str | None = None) -> di
     cjk_font_assignments = [{"text": text.get_text()[:80], "fontfamily": [str(item) for item in text.get_fontfamily()]} for text in texts if re.search(r"[\u3400-\u9fff\uf900-\ufaff]", text.get_text())]
     expected_series = getattr(figure, "_sciviz_expected_series", [])
     colors = [item["color"] for item in expected_series if item.get("color")]
-    legend_labels = [text.get_text() for axis in figure.axes if axis.get_legend() for text in axis.get_legend().get_texts()]
+    legends = [axis.get_legend() for axis in figure.axes if axis.get_legend() is not None] + list(figure.legends)
+    legend_labels = [text.get_text() for legend in legends for text in legend.get_texts()]
+    legend_data_overlaps = legend_artist_overlaps(figure, renderer)
+    font_sizes = [float(text.get_fontsize()) for text in texts]
     expected_labels = [item["label"] for item in expected_series]
     legend_errors: list[str] = []
     if len(expected_labels) > 1 and legend_labels != expected_labels:
@@ -761,11 +842,13 @@ def visual_audit(figure: Any, dpi: int, requested_font: str | None = None) -> di
         "tick_overlap_candidates": sorted(set(overlaps))[:30],
         "canvas_pixels": [int(figure_box.width), int(figure_box.height)],
         "requested_dpi": dpi,
-        "visual_audit_scope": "Automatic text bounds, tick collision, and glyph checks; final raster/PDF preview still requires visual viewing.",
+        "visual_audit_scope": "Automatic text bounds, tick collision, glyph, minimum-font and legend/data intersection checks; final raster/PDF preview still requires visual viewing.",
         "palette_series_count": len(colors),
         "legend_labels": legend_labels,
         "expected_series_labels": expected_labels,
         "legend_errors": legend_errors,
+        "legend_data_overlap_candidates": legend_data_overlaps,
+        "minimum_font_size_pt": min(font_sizes) if font_sizes else None,
         "cjk_font_assignments": cjk_font_assignments,
     }
 
@@ -924,6 +1007,7 @@ def caption_text(figure_id: str, specification: dict[str, Any], build: BuildResu
     accounting = facts["accounting"]
     denominator = accounting["rows_after_filter"]
     excluded = accounting["excluded_missing_rows"]
+    excluded_nonfinite = accounting.get("excluded_nonfinite_rows", 0)
     source_phrase = f"Source: {source.source_path.name}, table/query {source.table_id}, SHA-256 {source_hash}; plot-data retain one-based source row identifiers."
     observation_unit = specification.get("observation_unit") or specification.get("inference", {}).get("observation_unit") or "row (observation unit not further specified)"
     object_by_kind = {
@@ -934,7 +1018,10 @@ def caption_text(figure_id: str, specification: dict[str, Any], build: BuildResu
         "composition": f"{specification.get('aggregation', 'count')} by {specification.get('category')} (table {source.table_id})",
     }
     object_description = object_by_kind.get(kind, source.table_id)
-    base = f"Figure {figure_id} | {title}. Study object: {object_description}; observation unit: {observation_unit}; {n} of {denominator} post-filter rows are shown; {excluded} rows with missing figure-required fields are excluded only from this figure."
+    base = f"Figure {figure_id} | {title}. Study object: {object_description}; observation unit: {observation_unit}; {n} of {denominator} post-filter rows are shown. Mutually exclusive exclusions (missing evaluated first): {excluded} rows with missing figure-required fields; {excluded_nonfinite} rows with non-finite numeric required fields. Exclusions apply only to this figure."
+    fully_excluded = accounting.get("groups_fully_excluded", [])
+    if fully_excluded:
+        base += " Groups with no finite complete observations and therefore no plotted series: " + ", ".join(str(value) for value in fully_excluded) + "."
     if kind == "comparison":
         duplicate_text = "exact duplicates explicitly removed before figure-specific complete-case handling" if facts.get("duplicate_policy") == "drop_exact" else "duplicate rows retained"
         mark_text = "Bars encode group means from a zero baseline; raw distributions remain available in the cleaned data" if facts.get("mark") == "bar" else "Small points are individual observations and large marks are group means; deterministic horizontal jitter only separates points and encodes no value"
@@ -976,7 +1063,7 @@ def caption_text(figure_id: str, specification: dict[str, Any], build: BuildResu
     if x_axis_label or y_axis_label:
         detail += f" Axis labels: X={x_axis_label or 'not applicable'}; Y={y_axis_label or 'not applicable'}."
     unit_limits = "Axis labels state 'unit not reported' where neither the column name nor case data dictionary supplied a unit."
-    limitations = "Missing-value exclusions are figure-specific; IQR outliers and exact duplicates are reported and retained unless an explicit change record says otherwise. " + unit_limits
+    limitations = "Missing and non-finite exclusions are figure-specific and use the denominator above; IQR outliers and exact duplicates are reported and retained unless an explicit change record says otherwise. " + unit_limits
     if build.uncertainties:
         limitations += " Unmet request: " + " ".join(build.uncertainties)
     formats = ", ".join(record["format"].upper() for record in exports) or "no successful export"
@@ -1007,6 +1094,8 @@ def initial_uncertainties(inspection: dict[str, Any], case: dict[str, Any]) -> l
         for column in profile["columns"]:
             if column["inferred_type"] == "numeric" and column["unit"] is None:
                 uncertainties.append(f"Unit not reported for {profile['table_id']}.{column['name']}; axis will state this explicitly.")
+            if column.get("nonfinite", 0):
+                uncertainties.append(f"{profile['table_id']}.{column['name']} has {column['nonfinite']} non-finite numeric values; finite profiles/statistics exclude them, original source values remain in snapshots, and figure exclusions retain source rows.")
         if profile["exact_duplicate_rows_beyond_first"]:
             uncertainties.append(f"{profile['table_id']} has {profile['exact_duplicate_rows_beyond_first']} exact duplicate rows beyond first; retained without averaging.")
         if profile["rows"] == 0:
@@ -1018,20 +1107,51 @@ def initial_uncertainties(inspection: dict[str, Any], case: dict[str, Any]) -> l
     return uncertainties
 
 
-def build_result(case: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+def build_result(case: dict[str, Any], context: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     contract = case.get("output_contract", {})
-    projected, missing = project_output_contract(contract, context)
-    result = dict(context)
-    if isinstance(projected, dict):
-        result.update(projected)
-    elif contract:
-        result["contract_result"] = projected
-    result["case_id"] = context.get("case_id")
-    result["status"] = context["status"]
-    result["sources"] = context["sources"]
-    result["uncertainty"] = list(dict.fromkeys(context["uncertainty"] + [f"Unpopulated output_contract field: {field}" for field in missing]))
-    result["change_records"] = context["change_records"]
-    return result
+    projection_context = dict(context)
+    for name, value in case.items():
+        projection_context.setdefault(name, value)
+    projected, missing, required_missing = project_output_contract(contract, projection_context)
+    closed = output_contract_closed(contract)
+    if required_missing:
+        context["status"] = "partial"
+        if isinstance(projected, dict) and "status" in projected:
+            projected["status"] = "partial"
+    if closed:
+        # A closed contract is constructed directly from its projection. Never
+        # merge the full working context back into it after projection.
+        result = projected if isinstance(projected, dict) else {}
+    else:
+        result = dict(context)
+        if isinstance(projected, dict):
+            result.update(projected)
+        elif contract:
+            result["contract_result"] = projected
+        result["case_id"] = context.get("case_id")
+        result["status"] = context["status"]
+        result["sources"] = context["sources"]
+        result["uncertainty"] = list(dict.fromkeys(
+            context["uncertainty"]
+            + [f"Unpopulated output_contract field: {field}" for field in missing]
+            + [f"Required output_contract field is unpopulated; status forced partial: {field}" for field in required_missing]
+        ))
+        result["change_records"] = context["change_records"]
+    report = {
+        "closed": closed,
+        "unpopulated_fields": missing,
+        "required_missing": required_missing,
+        "status_forced_partial": bool(required_missing),
+        "run_started_unix": context.get("checks", {}).get("run_started_unix"),
+        "projection_policy": "declared fields only at every closed object; no post-projection context merge",
+    }
+    return result, report
+
+
+def write_result_checkpoint(result_path: Path, output: Path, case: dict[str, Any], context: dict[str, Any]) -> None:
+    result, contract_report = build_result(case, context)
+    write_json(output / "quality" / "contract-validation.json", contract_report)
+    write_json(result_path, result)
 
 
 def run_workflow(args: argparse.Namespace) -> int:
@@ -1072,7 +1192,7 @@ def run_workflow(args: argparse.Namespace) -> int:
     if not bounded_figures:
         context["uncertainty"].append("No figure specification could be inferred or was supplied.")
     result_path = output / "result.json"
-    write_json(result_path, build_result(case, context))
+    write_result_checkpoint(result_path, output, case, context)
     write_caption_index(output, [])
     code_dir = output / "code"
     code_dir.mkdir(parents=True, exist_ok=True)
@@ -1115,7 +1235,7 @@ def run_workflow(args: argparse.Namespace) -> int:
             context["uncertainty"].extend(build.uncertainties)
             plot_record, mapping_record = relative_plot_records(build, output, figure_id)
             source_record = next(source for source in inspected["sources"] if Path(source["path"]) == table.source_path)
-            mapping_record.update({"figure_id": figure_id, "figure_type": kind, "source": {"table_id": table_id, "path": str(table.source_path), "sha256": source_record["sha256"], "query": table.query}, "filters": filter_records, "cleaning": {"duplicate_policy": figure_spec.get("duplicate_policy", "retain"), "outlier_policy": "IQR outliers reported and retained", "missing_policy": "figure-specific complete cases"}, "render_specification": figure_spec, "plot_data_sha256_computed_from_csv": sha256_file(output / plot_record["csv"])})
+            mapping_record.update({"figure_id": figure_id, "figure_type": kind, "source": {"table_id": table_id, "path": str(table.source_path), "sha256": source_record["sha256"], "query": table.query}, "filters": filter_records, "cleaning": {"duplicate_policy": figure_spec.get("duplicate_policy", "retain"), "outlier_policy": "IQR outliers reported and retained", "missing_policy": "figure-specific complete cases with finite numeric values; missing and non-finite exclusions counted separately"}, "render_specification": figure_spec, "plot_data_sha256_computed_from_csv": sha256_file(output / plot_record["csv"])})
             # The mapping path is defined by the plot record, not by a second handwritten number source.
             mapping_path = output / plot_record["mapping_json"]
             write_json(mapping_path, mapping_record)
@@ -1130,12 +1250,15 @@ def run_workflow(args: argparse.Namespace) -> int:
             caption_path.parent.mkdir(parents=True, exist_ok=True)
             caption_path.write_text(caption + "\n", encoding="utf-8")
             captions.append(caption)
-            figure_status = "complete" if exports and not export_errors and not visual["tick_overlap_candidates"] and not build.uncertainties else "partial"
+            figure_status = "complete" if exports and not export_errors and not visual["tick_overlap_candidates"] and not visual["legend_data_overlap_candidates"] and not build.uncertainties else "partial"
             if export_errors or build.uncertainties:
                 any_failure = True
-            if visual["tick_overlap_candidates"]:
+            if visual["tick_overlap_candidates"] or visual["legend_data_overlap_candidates"]:
                 any_failure = True
+            if visual["tick_overlap_candidates"]:
                 context["uncertainty"].append(f"{figure_id}: automatic tick-overlap candidates require visual review: {visual['tick_overlap_candidates'][:3]}")
+            if visual["legend_data_overlap_candidates"]:
+                context["uncertainty"].append(f"{figure_id}: legend/data overlap candidates require layout correction and visual review: {visual['legend_data_overlap_candidates'][:3]}")
             if exports:
                 any_export = True
             figure_record = {"id": figure_id, "type": kind, "source": table_id, "status": figure_status, "reason": figure_spec.get("title", "Schema- and task-driven encoding"), "exports": exports, "caption": str(caption_path.relative_to(output)), "plot_data": plot_record["csv"], "mapping": plot_record["mapping_json"], "export_errors": export_errors}
@@ -1152,7 +1275,7 @@ def run_workflow(args: argparse.Namespace) -> int:
         if not any_export and not any_failure and not bounded_figures:
             context["status"] = "no_data" if not inspected["tables"] or all(profile["rows"] == 0 for profile in inspected["profiles"]) else "partial"
         write_caption_index(output, context["captions"])
-        write_json(result_path, build_result(case, context))
+        write_result_checkpoint(result_path, output, case, context)
     if not bounded_figures:
         context["status"] = "no_data" if not inspected["tables"] or all(profile["rows"] == 0 for profile in inspected["profiles"]) else "partial"
     elif not any_export:
@@ -1164,7 +1287,7 @@ def run_workflow(args: argparse.Namespace) -> int:
     context["checks"]["run_finished_unix"] = time.time()
     context["checks"]["elapsed_seconds"] = context["checks"]["run_finished_unix"] - run_started
     write_caption_index(output, context["captions"])
-    write_json(result_path, build_result(case, context))
+    write_result_checkpoint(result_path, output, case, context)
     print(json.dumps({"status": context["status"], "figures": len(context["figures"]), "exports": sum(len(figure.get("exports", [])) for figure in context["figures"]), "result": str(result_path), "elapsed_seconds": context["checks"]["elapsed_seconds"]}, ensure_ascii=False))
     return 0 if context["status"] == "complete" else 2
 
@@ -1227,6 +1350,30 @@ def verify_comparison_statistics(output: Path, figure_id: str, mapping: dict[str
     return errors
 
 
+def result_figure_records(result: dict[str, Any]) -> list[dict[str, Any]]:
+    if isinstance(result.get("figures"), list):
+        return result["figures"]
+
+    def search(node: Any) -> list[dict[str, Any]]:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                if normalized in {"figures", "plots", "charts"} and isinstance(value, list):
+                    return value
+            for value in node.values():
+                found = search(value)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = search(value)
+                if found:
+                    return found
+        return []
+
+    return search(result)
+
+
 def verify_output(output: Path) -> dict[str, Any]:
     result_path = output / "result.json"
     errors: list[str] = []
@@ -1234,17 +1381,41 @@ def verify_output(output: Path) -> dict[str, Any]:
     if not result_path.is_file():
         return {"valid": False, "errors": ["result.json missing"], "checks": 0}
     result = read_json(result_path)
-    for field_name in ("case_id", "status", "sources", "uncertainty", "change_records"):
+    for path in nonfinite_json_paths(result):
+        errors.append(f"result.json contains a nonfinite number at {path}")
+    inspection_path = output / "quality" / "inspection.json"
+    inspection = read_json(inspection_path) if inspection_path.is_file() else {}
+    contract = inspection.get("output_contract", {}) if isinstance(inspection, dict) else {}
+    closed = output_contract_closed(contract)
+    core_fields = ("case_id", "status") if closed else ("case_id", "status", "sources", "uncertainty", "change_records")
+    for field_name in core_fields:
         checks += 1
         if field_name not in result:
             errors.append(f"Missing required field {field_name}")
-    run_started = float(result.get("checks", {}).get("run_started_unix", 0))
-    for figure in result.get("figures", []):
+    contract_required_missing: list[str] = []
+    if contract:
+        contract_errors, contract_required_missing = validate_output_contract(result, contract)
+        errors.extend(contract_errors)
+        checks += 1
+    contract_report_path = output / "quality" / "contract-validation.json"
+    contract_report = read_json(contract_report_path) if contract_report_path.is_file() else {}
+    if closed and not contract_report_path.is_file():
+        errors.append("Closed output contract validation sidecar is missing")
+    if contract_report:
+        for path in nonfinite_json_paths(contract_report):
+            errors.append(f"contract-validation.json contains a nonfinite number at {path}")
+        if contract_report.get("required_missing", []) != contract_required_missing:
+            errors.append("Required-field sidecar differs from recursive contract verification")
+        if contract_required_missing and result.get("status") == "complete":
+            errors.append("Required contract fields are unpopulated but status is complete")
+    run_started = float(result.get("checks", {}).get("run_started_unix", contract_report.get("run_started_unix") or 0))
+    figure_records = result_figure_records(result)
+    for figure in figure_records:
         figure_id = figure.get("id")
         accounting = result.get("checks", {}).get("figures", {}).get(figure_id, {}).get("observation_accounting")
         if accounting:
             checks += 1
-            if accounting["rows_after_filter"] != accounting["plotted_rows"] + accounting["excluded_missing_rows"]:
+            if accounting["rows_after_filter"] != accounting["plotted_rows"] + accounting["excluded_missing_rows"] + accounting.get("excluded_nonfinite_rows", 0):
                 errors.append(f"{figure_id}: observation accounting mismatch")
         for export in figure.get("exports", []):
             path = output / export["path"]
@@ -1271,6 +1442,16 @@ def verify_output(output: Path) -> dict[str, Any]:
         if mapping_path:
             checks += 1
             mapping = read_json(output / mapping_path)
+            for path in nonfinite_json_paths(mapping):
+                errors.append(f"{figure_id}: mapping contains a nonfinite number at {path}")
+            mapped_accounting = mapping.get("observation_accounting")
+            if mapped_accounting:
+                checks += 1
+                if mapped_accounting["rows_after_filter"] != mapped_accounting["plotted_rows"] + mapped_accounting["excluded_missing_rows"] + mapped_accounting.get("excluded_nonfinite_rows", 0):
+                    errors.append(f"{figure_id}: mapping observation accounting mismatch")
+                if accounting is not None and accounting != mapped_accounting:
+                    errors.append(f"{figure_id}: result and mapping observation accounting differ")
+                accounting = mapped_accounting
             csv_path = output / mapping["plot_data_csv"]
             for auxiliary in mapping.get("auxiliary_plot_data", []):
                 auxiliary_path = output / auxiliary["path"]
@@ -1283,7 +1464,7 @@ def verify_output(output: Path) -> dict[str, Any]:
                 errors.extend(verify_comparison_statistics(output, figure_id, mapping, pd.read_csv(csv_path)))
             elif figure.get("type") in {"time", "composition"} and isinstance(mapping.get("statistics"), list):
                 errors.extend(compare_statistical_tables(pd.DataFrame(mapping["statistics"]), pd.read_csv(csv_path), f"{figure_id} mapping versus plot-data"))
-            if json.dumps(json_safe(result.get("statistics", {}).get(figure_id)), sort_keys=True, ensure_ascii=False) != json.dumps(json_safe(mapping.get("statistics")), sort_keys=True, ensure_ascii=False):
+            if "statistics" in result and json.dumps(json_safe(result.get("statistics", {}).get(figure_id)), sort_keys=True, ensure_ascii=False, allow_nan=False) != json.dumps(json_safe(mapping.get("statistics")), sort_keys=True, ensure_ascii=False, allow_nan=False):
                 errors.append(f"{figure_id}: result.statistics and mapping statistics differ")
             if accounting and caption_path:
                 caption_body = (output / caption_path).read_text(encoding="utf-8")
@@ -1299,7 +1480,7 @@ def verify_output(output: Path) -> dict[str, Any]:
                     if row.n >= 2 and mapping["error_interval"]["definition"].lower() == "se":
                         if not math.isclose(row.error_high - row.mean, row.se, rel_tol=1e-8, abs_tol=1e-8):
                             errors.append(f"{figure_id}: SE error definition mismatch")
-    return {"valid": not errors and result.get("status") == "complete", "status": result.get("status"), "errors": errors, "checks": checks, "figures": len(result.get("figures", []))}
+    return {"valid": not errors and result.get("status") == "complete", "status": result.get("status"), "errors": errors, "checks": checks, "figures": len(figure_records)}
 
 
 def main(argv: list[str] | None = None) -> int:
