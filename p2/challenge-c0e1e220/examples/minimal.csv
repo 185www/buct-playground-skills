@@ -1,0 +1,14 @@
+record_id,group,strength_mpa
+R01,control,20
+R02,control,21
+R03,control,22
+R04,control,23
+R05,control,24
+R06,control,80
+R06,control,80
+R07,treatment,25
+R08,treatment,26
+R09,treatment,27
+R10,treatment,28
+R11,treatment,29
+R12,treatment,

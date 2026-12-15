@@ -1,0 +1,10 @@
+{
+  "case_summary": "本例仅演示从合成表格到可复核统计结果的调用流程，不代表任何正式案例。",
+  "analyses": {
+    "strength_welch": {
+      "practical_interpretation": "合成数据没有实际工程意义阈值，不据此评价材料优劣。",
+      "causal_scope": "未提供随机分配或混杂控制证据，不作因果解释。",
+      "limitations": ["样本为人工构造，仅用于验证接口、方向和输出结构。"]
+    }
+  }
+}

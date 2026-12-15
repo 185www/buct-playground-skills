@@ -1,0 +1,41 @@
+{
+  "seed": 20250308,
+  "max_rows": 10000,
+  "decision_table": [
+    {
+      "analysis_id": "strength_welch",
+      "question": "treatment 与 control 的平均强度差多少？",
+      "outcome": "strength_mpa",
+      "outcome_type": "continuous",
+      "design": "independent",
+      "observation_unit": "独立合成试件；record_id 仅为导出记录标识",
+      "group": "group",
+      "group_order": ["control", "treatment"],
+      "method": "welch",
+      "effect_size": "raw mean difference and Hedges g",
+      "interval": "Welch–Satterthwaite 95% CI",
+      "outcome_unit": "MPa"
+    }
+  ],
+  "families": [],
+  "analyses": [
+    {
+      "analysis_id": "strength_welch",
+      "dataset": "minimal.csv",
+      "question": "treatment 与 control 的平均强度差多少？",
+      "outcome": "strength_mpa",
+      "outcome_type": "continuous",
+      "design": "independent",
+      "observation_unit": "独立合成试件；record_id 仅为导出记录标识",
+      "group": "group",
+      "group_order": ["control", "treatment"],
+      "method": "welch",
+      "outcome_unit": "MPa",
+      "alternative": "two-sided",
+      "alpha": 0.05,
+      "duplicate_policy": "retain",
+      "role": "primary",
+      "bootstrap": 100
+    }
+  ]
+}
