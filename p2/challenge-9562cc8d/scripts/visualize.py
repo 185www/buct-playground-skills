@@ -89,6 +89,7 @@ def environment_record() -> dict[str, Any]:
         "scipy": package_version("scipy"),
         "pillow": package_version("pillow"),
         "openpyxl": package_version("openpyxl"),
+        "xlrd": package_version("xlrd"),
         "backend": matplotlib.get_backend(),
         "network_downloads_used": False,
         "pdffonts": shutil.which("pdffonts"),
@@ -145,6 +146,8 @@ def inspect_inputs(input_dir: Path, work: Path) -> dict[str, Any]:
         "unit_map": units,
         "change_records": conversions,
         "candidate_specification": specification,
+        "task_requirements": specification.get("task_requirements", []),
+        "unresolved_requirements": specification.get("unresolved", []),
         "empty_sources": [profile["table_id"] for profile in profiles if profile["rows"] == 0],
         "source_load_failures": [source for source in sources if source["status"] == "failed"],
     }
@@ -231,7 +234,8 @@ def register_series(build: BuildResult, label: str, color: str, marker: str, art
     if isinstance(artist, Line2D):
         actual.update({"color": matplotlib.colors.to_hex(artist.get_color()).lower(), "marker": artist.get_marker(), "linestyle": artist.get_linestyle()})
         if observation_count is not None:
-            actual["observation_count"] = len(artist.get_xdata())
+            y_data = np.asarray(artist.get_ydata(), dtype=float)
+            actual["observation_count"] = int(np.isfinite(y_data).sum())
     else:
         actual["color"] = (_collection_color(artist) or "").lower()
         if observation_count is not None:
@@ -457,48 +461,109 @@ def build_time(frame: pd.DataFrame, specification: dict[str, Any], units: dict[s
         raise DataError("Time plot supports at most eight explicitly mapped series; use task-justified panels.")
     keys = [time_column] + ([group] if group else [])
     duplicated_times = bool(valid.duplicated(keys).any())
+    aggregation = specification.get("aggregation", "none")
+    if aggregation not in {"none", "mean"}:
+        raise DataError("Time aggregation must be explicit 'none' or 'mean'; repeated keys are never averaged implicitly.")
+    observation_unit = specification.get("observation_unit") or specification.get("inference", {}).get("observation_unit")
+    repeat_structure = specification.get("repeat_structure")
+    semantic_text = json.dumps(json_safe(repeat_structure), ensure_ascii=False) if isinstance(repeat_structure, (dict, list)) else str(repeat_structure or "")
+    independent_repeat = bool(
+        specification.get("inference", {}).get("design") == "independent"
+        or re.search(r"independent|独立", str(observation_unit or "") + " " + semantic_text, re.I)
+        or (isinstance(repeat_structure, dict) and repeat_structure.get("independent_replicates") is True)
+    )
+    can_aggregate = duplicated_times and aggregation == "mean" and bool(observation_unit) and bool(repeat_structure) and independent_repeat
+    degraded_repeats = duplicated_times and not can_aggregate
     error = specification.get("error", "95% CI")
-    stats = time_statistics(valid, time_column, value, group, error)
+    if can_aggregate:
+        stats = time_statistics(valid, time_column, value, group, error)
+        aggregated = True
+    else:
+        stats = valid[[SOURCE_ID, ROW_ID] + needed].copy()
+        stats["n"] = 1
+        stats["mean"] = stats[value].astype(float)
+        stats["error_definition"] = "none (unaggregated observations)"
+        stats["source_rows"] = stats[ROW_ID].astype(int).astype(str)
+        stats = stats.sort_values(keys, kind="stable")
+        aggregated = False
     figure, axis = base_figure(specification)
     build = BuildResult(figure, stats.copy(), {}, {})
     group_values = valid[group].drop_duplicates().tolist() if group else [None]
     group_labels = category_labels(group_values)
+    gap_records: list[dict[str, Any]] = []
     for index, group_value in enumerate(group_values):
         color, marker, linestyle = PALETTE[index % len(PALETTE)], MARKERS[index % len(MARKERS)], LINESTYLES[index % len(LINESTYLES)]
         subset = stats if group is None else stats.loc[stats[group] == group_value]
         subset = subset.sort_values(time_column, kind="stable")
-        x_values = subset[time_column]
-        line_list = axis.plot(x_values, subset["mean"].astype(float), color=color, marker=marker, linestyle=linestyle, linewidth=1.5, markersize=4, label=group_labels[index] if group is not None else value)
-        if duplicated_times and "error_low" in subset:
-            lower = pd.to_numeric(subset["error_low"], errors="coerce")
-            upper = pd.to_numeric(subset["error_high"], errors="coerce")
-            mask = lower.notna() & upper.notna()
-            if mask.any():
-                if pd.api.types.is_datetime64_any_dtype(x_values):
-                    x_band = x_values.loc[mask].to_numpy()
-                else:
-                    x_band = x_values.loc[mask].astype(float).to_numpy()
-                axis.fill_between(x_band, lower.loc[mask].astype(float), upper.loc[mask].astype(float), color=color, alpha=0.16, linewidth=0)
+        raw_group = frame if group is None else frame.loc[frame[group] == group_value]
+        valid_group = valid if group is None else valid.loc[valid[group] == group_value]
+        observed_times = valid_group[time_column].dropna().drop_duplicates()
+        if not observed_times.empty:
+            lower, upper = observed_times.min(), observed_times.max()
+            global_times = frame[time_column].dropna().drop_duplicates().sort_values(kind="stable")
+            expected_times = global_times.loc[(global_times >= lower) & (global_times <= upper)]
+            observed_set = set(observed_times.tolist())
+            gap_times = [item for item in expected_times.tolist() if item not in observed_set]
+            for gap_time in gap_times:
+                source_rows = raw_group.loc[raw_group[time_column] == gap_time, ROW_ID].astype(int).tolist()
+                gap_records.append({"group": json_safe(group_value), "time": json_safe(gap_time), "source_rows": source_rows, "reason": "No finite complete observation at this task-observed time key; line interrupted without interpolation."})
+        else:
+            expected_times = pd.Series([], dtype=valid[time_column].dtype)
         label = group_labels[index] if group is not None else value
-        register_series(build, label, color, marker, line_list[0], linestyle, observation_count=len(subset))
+        if degraded_repeats:
+            artist = axis.scatter(subset[time_column], subset["mean"].astype(float), color=color, marker=marker, s=34, alpha=0.75, edgecolors="black", linewidths=0.25, label=label)
+            register_series(build, label, color, marker, artist, observation_count=len(subset))
+        else:
+            if gap_records and any(record["group"] == json_safe(group_value) for record in gap_records):
+                lookup = subset.set_index(time_column)["mean"]
+                y_values = [float(lookup[item]) if item in lookup.index else np.nan for item in expected_times.tolist()]
+                x_values = expected_times
+            else:
+                x_values = subset[time_column]
+                y_values = subset["mean"].astype(float).to_numpy()
+            line_list = axis.plot(x_values, y_values, color=color, marker=marker, linestyle=linestyle, linewidth=1.5, markersize=4, label=label)
+            if aggregated and "error_low" in subset:
+                lower_error = pd.to_numeric(subset["error_low"], errors="coerce")
+                upper_error = pd.to_numeric(subset["error_high"], errors="coerce")
+                mask = lower_error.notna() & upper_error.notna()
+                if mask.any():
+                    x_band_values = subset[time_column].loc[mask]
+                    x_band = x_band_values.to_numpy() if pd.api.types.is_datetime64_any_dtype(x_band_values) else x_band_values.astype(float).to_numpy()
+                    axis.fill_between(x_band, lower_error.loc[mask].astype(float), upper_error.loc[mask].astype(float), color=color, alpha=0.16, linewidth=0)
+            register_series(build, label, color, marker, line_list[0], linestyle, observation_count=len(subset))
     axis.set_xlabel(time_column if pd.api.types.is_datetime64_any_dtype(valid[time_column]) else axis_label(time_column, units, specification.get("units")))
     axis.set_ylabel(axis_label(value, units, specification.get("units")))
     apply_panel_title(axis, specification, f"{value} over {time_column}")
     if group:
         axis.legend(title=group, fontsize=8, title_fontsize=8, frameon=False)
     finish_axis(axis, specification)
+    if aggregated:
+        aggregation_text = "explicit mean at repeated time/group keys; independent replicate semantics established"
+    elif degraded_repeats:
+        aggregation_text = "none; repeated time/group keys preserved as unaggregated raw points without connecting lines"
+    else:
+        aggregation_text = "none; one line through chronologically ordered observations with gaps at missing time keys"
     build.mapping = {
-        "aggregation": "mean at repeated time/group keys with intervals" if duplicated_times else "none; one line through chronologically ordered observations",
+        "aggregation": aggregation_text,
+        "aggregation_requested": aggregation,
+        "repeat_structure": json_safe(repeat_structure),
+        "independent_replicate_unit": observation_unit if aggregated else None,
         "statistics": stats.to_dict(orient="records"),
         "x": {"column": time_column, "encoding": "chronological ordered position", "label": axis.get_xlabel(), "scale": "log" if specification.get("log_x") else "linear"},
-        "y": {"column": value, "encoding": "mean position" if duplicated_times else "observation position", "label": axis.get_ylabel(), "scale": "log" if specification.get("log_y") else "linear", "limits": list(axis.get_ylim())},
+        "y": {"column": value, "encoding": "mean position" if aggregated else "observation position", "label": axis.get_ylabel(), "scale": "log" if specification.get("log_y") else "linear", "limits": list(axis.get_ylim())},
         "color_shape_line": build.expected_series,
-        "error_interval": {"definition": error if duplicated_times else "none (unaggregated observations)", "source_columns": ["error_low", "error_high"] if duplicated_times else []},
+        "error_interval": {"definition": error if aggregated else "none (unaggregated observations)", "source_columns": ["error_low", "error_high"] if aggregated else [], "independent_replicate_unit": observation_unit if aggregated else None, "repeat_structure": json_safe(repeat_structure) if aggregated else None},
+        "line_gaps": gap_records,
         "observation_accounting": accounting,
     }
-    build.caption_facts = {"kind": "time", "n": int(accounting["plotted_rows"]), "groups": len(group_values), "aggregated": duplicated_times, "error": error if duplicated_times else "none", "accounting": accounting}
-    if duplicated_times:
-        build.extra_changes.append({"action": "aggregate_repeated_time_keys", "reason": "Repeated time or time-group keys required an explicit mean summary; raw source rows remain in plot-data.", "affected_rows": int(accounting["plotted_rows"])})
+    build.caption_facts = {"kind": "time", "n": int(accounting["plotted_rows"]), "groups": len(group_values), "aggregated": aggregated, "degraded_repeats": degraded_repeats, "aggregation_requested": aggregation, "error": error if aggregated else "none", "accounting": accounting, "line_gaps": gap_records, "observation_unit": observation_unit, "repeat_structure": json_safe(repeat_structure)}
+    if aggregated:
+        build.extra_changes.append({"action": "aggregate_repeated_time_keys", "reason": "The specification explicitly requested mean aggregation and established independent replicate unit/repeat structure; raw source rows remain in plot-data.", "affected_rows": int(accounting["plotted_rows"])})
+    elif degraded_repeats:
+        build.extra_changes.append({"action": "preserve_unaggregated_repeated_time_keys", "reason": "Repeated keys were not silently averaged; raw points are shown without lines pending explicit aggregation and independent replicate semantics.", "affected_rows": int(accounting["plotted_rows"])})
+        build.uncertainties.append("Repeated time/group keys require review: aggregation='mean' plus a declared independent replicate observation_unit and repeat_structure are required before averaging or computing intervals. Raw unaggregated points are preserved without connecting lines.")
+    if gap_records:
+        build.mapping["line_gap_count"] = len(gap_records)
     return build
 
 
@@ -1034,9 +1099,16 @@ def caption_text(figure_id: str, specification: dict[str, Any], build: BuildResu
         else:
             detail += " " + inference["reason"]
     elif kind == "time":
-        detail = f"Lines connect observations in chronological order; markers identify the same series by color, shape and line style. Aggregation={'mean at repeated time keys' if facts['aggregated'] else 'none'}; intervals are computed in the saved statistics when present. Series={facts['groups']}."
         if facts["aggregated"]:
-            detail += " " + interval_definition_text(facts["error"])
+            detail = f"Lines connect explicit means in chronological order; markers identify the same series by color, shape and line style. Independent replicate unit={facts.get('observation_unit')}; repeat structure={facts.get('repeat_structure')}. "
+            detail += interval_definition_text(facts["error"])
+        elif facts.get("degraded_repeats"):
+            detail = f"Repeated time/group keys are shown as unaggregated raw points without connecting lines or error bars; requested aggregation={facts.get('aggregation_requested')}. Independent replicate semantics were not established, so no mean or uncertainty interval was computed."
+        else:
+            detail = "Lines connect chronologically ordered observations without aggregation; markers identify the same series by color, shape and line style. No interval is computed for unaggregated observations."
+        if facts.get("line_gaps"):
+            detail += f" Lines are interrupted at {len(facts['line_gaps'])} time/group gaps with no finite complete observation; no interpolation connects across those gaps."
+        detail += f" Series={facts['groups']}."
     elif kind == "distribution":
         detail = "Individual observations are shown with deterministic vertical jitter because at least one group has n<5." if facts["small_sample"] else "Bars are histogram counts from zero; bins and all source-row memberships are saved in plot-data. The mean is not substituted for the distribution."
         detail += f" Groups={facts['groups']}. No significance test performed."
@@ -1045,7 +1117,8 @@ def caption_text(figure_id: str, specification: dict[str, Any], build: BuildResu
         statistic = facts["statistic"]
         if statistic.get("computed"):
             ci = f", Fisher-z 95% CI {statistic['ci95'][0]:.4g} to {statistic['ci95'][1]:.4g}" if statistic.get("ci95") else ", CI not computed"
-            detail += f" {statistic['method']} r={statistic['estimate']:.4g}{ci}, n={statistic['n']}. The coefficient is descriptive; no significance symbol is drawn."
+            symbol = "ρ" if statistic.get("method", "").startswith("Spearman") else "r"
+            detail += f" {statistic['method']} {symbol}={statistic['estimate']:.4g}{ci}, n={statistic['n']}. The coefficient is descriptive; no significance symbol is drawn."
         elif statistic.get("requested"):
             detail += " Correlation coefficient not computed: " + statistic["reason"]
         else:
@@ -1086,6 +1159,43 @@ def relative_plot_records(build: BuildResult, output: Path, figure_id: str) -> t
         plot_record["auxiliary"].append(record)
     mapping_record["auxiliary_plot_data"] = plot_record["auxiliary"]
     return plot_record, mapping_record
+
+
+def evaluate_task_coverage(requirements: list[dict[str, Any]], figures: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare the independent task.md denominator with the figure registry."""
+    records: list[dict[str, Any]] = []
+    for requirement in requirements:
+        requirement_id = requirement.get("requirement_id")
+        record = {
+            "requirement_id": requirement_id,
+            "type": requirement.get("type"),
+            "evidence": requirement.get("evidence"),
+            "source": requirement.get("source"),
+            "variables": requirement.get("variables"),
+        }
+        if requirement.get("status") == "unresolved":
+            record.update({"status": "unresolved", "figure_id": None, "reasons": requirement.get("unresolved_reasons", [])})
+        else:
+            figure = next((item for item in figures if item.get("requirement_id") == requirement_id), None)
+            if figure is None:
+                figure = next((item for item in figures if item.get("id") == requirement.get("figure_id")), None)
+            if figure is None:
+                record.update({"status": "missing", "figure_id": requirement.get("figure_id"), "reasons": ["No corresponding figure appears in the result registry."]})
+            else:
+                record["figure_id"] = figure.get("id")
+                record["figure_status"] = figure.get("status")
+                if figure.get("status") == "complete":
+                    record["status"] = "fulfilled"
+                elif figure.get("status") == "partial" or figure.get("exports"):
+                    record["status"] = "partial"
+                    record["reasons"] = [figure.get("error") or "A real figure exists, but inference, export, visual, or statistical requirements remain unmet."]
+                else:
+                    record["status"] = "failed"
+                    record["reasons"] = [figure.get("error", "Figure generation failed.")]
+        records.append(record)
+    counts = {status: sum(record["status"] == status for record in records) for status in ("fulfilled", "partial", "missing", "unresolved", "failed")}
+    summary = {"required": len(records), **counts, "complete": len(records) > 0 and counts["fulfilled"] == len(records)}
+    return {"requirements": records, "summary": summary, "denominator_source": "task.md requirement registry, not the generated figure list"}
 
 
 def initial_uncertainties(inspection: dict[str, Any], case: dict[str, Any]) -> list[str]:
@@ -1165,12 +1275,15 @@ def run_workflow(args: argparse.Namespace) -> int:
     specification = read_json(Path(args.spec)) if args.spec else inspected["specification"]
     settings = contract_render_settings(case.get("output_contract", {}))
     figures_spec = specification.get("figures", [])
+    requirements = inspected["inspection"].get("task_requirements", [])
+    unresolved_requirements = [item for item in requirements if item.get("status") == "unresolved"]
     max_figures = min(int(specification.get("max_figures", 6)), int(args.max_figures))
     bounded_figures = figures_spec[:max_figures]
     write_json(work / "plot-spec.resolved.json", specification)
     write_json(output / "run-spec.json", specification)
     quality_dir = output / "quality"
     write_json(quality_dir / "inspection.json", inspected["inspection"])
+    write_json(quality_dir / "task-requirements.json", {"source": "task.md", "requirements": requirements, "denominator_independent_of_generated_figures": True})
     cleaned_records: list[dict[str, Any]] = []
     for table_id, frame in inspected["cleaned"].items():
         clean_path = output / "data" / f"cleaned_{safe_name(table_id)}.csv"
@@ -1183,8 +1296,12 @@ def run_workflow(args: argparse.Namespace) -> int:
         "uncertainty": initial_uncertainties(inspected["inspection"], case) + ["Rendering has not completed; this is an early partial checkpoint."],
         "change_records": inspected["conversions"], "profiles": inspected["profiles"], "cleaned_data": cleaned_records,
         "figures": [], "captions": [], "plot_data": [], "statistics": {}, "checks": {"run_id": run_id, "run_started_unix": run_started, "figures": {}, "source_load_failures": inspected["inspection"]["source_load_failures"]},
+        "task_requirements": requirements, "task_coverage": evaluate_task_coverage(requirements, []),
         "environment": environment_record(), "run": {"run_id": run_id, "input": str(input_dir), "work": str(work), "seed": int(specification.get("seed", 20261214)), "max_figures": max_figures},
     }
+    if unresolved_requirements:
+        for requirement in unresolved_requirements:
+            context["uncertainty"].append(f"{requirement['requirement_id']} ({requirement['type']}) unresolved from task.md: " + " ".join(requirement.get("unresolved_reasons", [])))
     if len(figures_spec) > len(bounded_figures):
         context["uncertainty"].append(f"Only first {len(bounded_figures)} of {len(figures_spec)} requested figures attempted within the configured bound.")
     if not inspected["tables"]:
@@ -1192,6 +1309,7 @@ def run_workflow(args: argparse.Namespace) -> int:
     if not bounded_figures:
         context["uncertainty"].append("No figure specification could be inferred or was supplied.")
     result_path = output / "result.json"
+    write_json(quality_dir / "task-coverage.json", context["task_coverage"])
     write_result_checkpoint(result_path, output, case, context)
     write_caption_index(output, [])
     code_dir = output / "code"
@@ -1200,7 +1318,7 @@ def run_workflow(args: argparse.Namespace) -> int:
         shutil.copy2(module, code_dir / module.name)
     (output / "reproduce.sh").write_text("#!/usr/bin/env bash\nset -euo pipefail\npython3 \"$(dirname \"$0\")/code/visualize.py\" run --input \"${1:-/input}\" --work \"${2:-/app/work-rerun}\" --output \"${3:-/app/output-rerun}\" --spec \"$(dirname \"$0\")/run-spec.json\"\n", encoding="utf-8")
     any_export = False
-    any_failure = len(figures_spec) > len(bounded_figures)
+    any_failure = len(figures_spec) > len(bounded_figures) or bool(unresolved_requirements)
     captions: list[str] = []
     for index, figure_spec in enumerate(bounded_figures):
         figure_id = safe_name(str(figure_spec.get("id") or f"figure_{index + 1}"))
@@ -1261,26 +1379,34 @@ def run_workflow(args: argparse.Namespace) -> int:
                 context["uncertainty"].append(f"{figure_id}: legend/data overlap candidates require layout correction and visual review: {visual['legend_data_overlap_candidates'][:3]}")
             if exports:
                 any_export = True
-            figure_record = {"id": figure_id, "type": kind, "source": table_id, "status": figure_status, "reason": figure_spec.get("title", "Schema- and task-driven encoding"), "exports": exports, "caption": str(caption_path.relative_to(output)), "plot_data": plot_record["csv"], "mapping": plot_record["mapping_json"], "export_errors": export_errors}
+            figure_record = {"id": figure_id, "requirement_id": figure_spec.get("requirement_id"), "type": kind, "source": table_id, "status": figure_status, "reason": figure_spec.get("title", "Schema- and task-driven encoding"), "exports": exports, "caption": str(caption_path.relative_to(output)), "plot_data": plot_record["csv"], "mapping": plot_record["mapping_json"], "export_errors": export_errors}
             context["figures"].append(figure_record)
             context["captions"].append({"figure_id": figure_id, "path": str(caption_path.relative_to(output)), "text": caption})
             context["checks"]["figures"][figure_id] = {"visual": visual, "exports": exports, "observation_accounting": build.mapping["observation_accounting"], "encoding_errors": visual["encoding_errors"], "bar_baseline_errors": visual["bar_baseline_errors"]}
         except Exception as exc:
             any_failure = True
-            context["figures"].append({"id": figure_id, "type": figure_spec.get("type"), "source": figure_spec.get("source"), "status": "failed", "error": f"{type(exc).__name__}: {exc}", "exports": []})
+            context["figures"].append({"id": figure_id, "requirement_id": figure_spec.get("requirement_id"), "type": figure_spec.get("type"), "source": figure_spec.get("source"), "status": "failed", "error": f"{type(exc).__name__}: {exc}", "exports": []})
             context["uncertainty"].append(f"{figure_id} failed: {type(exc).__name__}: {exc}")
             context["checks"]["figures"][figure_id] = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc(limit=5)}
-        context["status"] = "partial" if any_failure or not any_export else "complete"
+        context["task_coverage"] = evaluate_task_coverage(requirements, context["figures"])
+        context["checks"]["task_coverage"] = context["task_coverage"]["summary"]
+        write_json(quality_dir / "task-coverage.json", context["task_coverage"])
+        coverage_pending = bool(requirements) and not context["task_coverage"]["summary"]["complete"]
+        context["status"] = "partial" if any_failure or not any_export or coverage_pending else "complete"
         context["uncertainty"] = [item for item in context["uncertainty"] if item != "Rendering has not completed; this is an early partial checkpoint."]
         if not any_export and not any_failure and not bounded_figures:
             context["status"] = "no_data" if not inspected["tables"] or all(profile["rows"] == 0 for profile in inspected["profiles"]) else "partial"
         write_caption_index(output, context["captions"])
         write_result_checkpoint(result_path, output, case, context)
+    context["task_coverage"] = evaluate_task_coverage(requirements, context["figures"])
+    context["checks"]["task_coverage"] = context["task_coverage"]["summary"]
+    write_json(quality_dir / "task-coverage.json", context["task_coverage"])
+    coverage_pending = bool(requirements) and not context["task_coverage"]["summary"]["complete"]
     if not bounded_figures:
         context["status"] = "no_data" if not inspected["tables"] or all(profile["rows"] == 0 for profile in inspected["profiles"]) else "partial"
     elif not any_export:
         context["status"] = "partial"
-    elif not any_failure and len(context["figures"]) == len(figures_spec) and all(figure["status"] == "complete" for figure in context["figures"]):
+    elif not any_failure and not coverage_pending and len(context["figures"]) == len(figures_spec) and all(figure["status"] == "complete" for figure in context["figures"]):
         context["status"] = "complete"
     else:
         context["status"] = "partial"
@@ -1326,7 +1452,8 @@ def verify_comparison_statistics(output: Path, figure_id: str, mapping: dict[str
         if specification.get("duplicate_policy", "retain") == "drop_exact":
             columns = [column for column in frame.columns if column not in INTERNAL_COLUMNS]
             frame = frame.loc[~frame[columns].duplicated(keep="first")].copy()
-        frame, _ = apply_filters(frame, mapping.get("filters"))
+        filter_specs = [record.get("filter", record) for record in mapping.get("filters", [])]
+        frame, _ = apply_filters(frame, filter_specs)
         valid, _ = complete_cases(frame, [specification["group"], specification["value"]])
         expected = group_statistics(valid, specification["group"], specification["value"], mapping["error_interval"]["definition"])
         errors.extend(compare_statistical_tables(mapped, expected, f"{figure_id} mapping versus cleaned-data recomputation"))
@@ -1410,6 +1537,33 @@ def verify_output(output: Path) -> dict[str, Any]:
             errors.append("Required contract fields are unpopulated but status is complete")
     run_started = float(result.get("checks", {}).get("run_started_unix", contract_report.get("run_started_unix") or 0))
     figure_records = result_figure_records(result)
+    requirements = inspection.get("task_requirements", []) if isinstance(inspection, dict) else []
+    recomputed_coverage = evaluate_task_coverage(requirements, figure_records)
+    coverage_path = output / "quality" / "task-coverage.json"
+    saved_coverage = read_json(coverage_path) if coverage_path.is_file() else None
+    coverage = recomputed_coverage
+    if saved_coverage is not None:
+        for path in nonfinite_json_paths(saved_coverage):
+            errors.append(f"task-coverage.json contains a nonfinite number at {path}")
+        if closed and not figure_records:
+            # A closed contract may legally omit the public figure registry. The
+            # internal registry remains the numerator; verify its artifacts.
+            coverage = saved_coverage
+            expected_ids = [item.get("requirement_id") for item in requirements]
+            saved_ids = [item.get("requirement_id") for item in saved_coverage.get("requirements", [])]
+            if saved_ids != expected_ids:
+                errors.append("Internal task coverage requirement IDs differ from task.md registry")
+            for item in saved_coverage.get("requirements", []):
+                if item.get("status") == "fulfilled":
+                    figure_id = safe_name(str(item.get("figure_id")))
+                    if not (output / "figures" / f"{figure_id}.png").is_file() or not (output / "plot-data" / f"{figure_id}.mapping.json").is_file():
+                        errors.append(f"{item.get('requirement_id')}: fulfilled internal coverage lacks PNG/mapping artifacts")
+        elif saved_coverage.get("summary") != recomputed_coverage["summary"]:
+            errors.append("Task coverage sidecar differs from task.md requirements and figure registry")
+    elif requirements:
+        errors.append("Task coverage sidecar is missing")
+    if requirements and result.get("status") == "complete" and not coverage.get("summary", {}).get("complete"):
+        errors.append("Task requirement denominator is not fulfilled; complete status is invalid")
     for figure in figure_records:
         figure_id = figure.get("id")
         accounting = result.get("checks", {}).get("figures", {}).get(figure_id, {}).get("observation_accounting")
@@ -1464,6 +1618,13 @@ def verify_output(output: Path) -> dict[str, Any]:
                 errors.extend(verify_comparison_statistics(output, figure_id, mapping, pd.read_csv(csv_path)))
             elif figure.get("type") in {"time", "composition"} and isinstance(mapping.get("statistics"), list):
                 errors.extend(compare_statistical_tables(pd.DataFrame(mapping["statistics"]), pd.read_csv(csv_path), f"{figure_id} mapping versus plot-data"))
+            if figure.get("type") == "time":
+                aggregated = str(mapping.get("aggregation", "")).startswith("explicit mean")
+                requested_aggregation = mapping.get("render_specification", {}).get("aggregation", "none")
+                if aggregated and (requested_aggregation != "mean" or not mapping.get("error_interval", {}).get("independent_replicate_unit")):
+                    errors.append(f"{figure_id}: repeated-time mean lacks explicit mean aggregation or independent replicate semantics")
+                if not aggregated and any(int(row.get("n", 0)) != 1 for row in mapping.get("statistics", [])):
+                    errors.append(f"{figure_id}: unaggregated time mapping contains an implicit multi-row mean")
             if "statistics" in result and json.dumps(json_safe(result.get("statistics", {}).get(figure_id)), sort_keys=True, ensure_ascii=False, allow_nan=False) != json.dumps(json_safe(mapping.get("statistics")), sort_keys=True, ensure_ascii=False, allow_nan=False):
                 errors.append(f"{figure_id}: result.statistics and mapping statistics differ")
             if accounting and caption_path:

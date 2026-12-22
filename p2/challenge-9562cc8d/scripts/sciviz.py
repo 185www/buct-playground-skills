@@ -188,7 +188,19 @@ def discover_tables(input_dir: Path, case: dict[str, Any], max_sources: int = 32
         try:
             if suffix in TABLE_EXTENSIONS:
                 if suffix in {".xlsx", ".xls"}:
-                    sheets = pd.read_excel(path, sheet_name=None)
+                    if suffix == ".xlsx":
+                        try:
+                            import openpyxl  # noqa: F401
+                        except ImportError as exc:
+                            raise DataError(f"Reading .xlsx input {path.name} requires openpyxl; the file was not treated as empty.") from exc
+                        excel_engine = "openpyxl"
+                    else:
+                        try:
+                            import xlrd  # noqa: F401
+                        except ImportError as exc:
+                            raise DataError(f"Reading legacy .xls input {path.name} requires xlrd; install xlrd and rerun. The file was not treated as empty.") from exc
+                        excel_engine = "xlrd"
+                    sheets = pd.read_excel(path, sheet_name=None, engine=excel_engine)
                     for sheet_name, frame in sheets.items():
                         table_id = f"{path.stem}::{sheet_name}"
                         tables[table_id] = TableData(table_id, _add_row_ids(frame, table_id), path, sheet=str(sheet_name), notes=notes)
@@ -299,8 +311,11 @@ def axis_label(column: str, units: dict[str, str], overrides: dict[str, str] | N
     unit = column_unit(column, units, overrides)
     if unit is None:
         return f"{column} (unit not reported)"
-    if re.search(r"[\(\[]\s*" + re.escape(unit) + r"\s*[\)\]]\s*$", column):
-        return column
+    terminal_unit = re.search(r"[\(\[]\s*([^\)\]]{1,60}?)\s*[\)\]]\s*$", column)
+    if terminal_unit:
+        reported_parts = [part.strip() for part in re.split(r"[,;]", terminal_unit.group(1))]
+        if unit in reported_parts or re.search(r"[\(\[]\s*" + re.escape(unit) + r"\s*[\)\]]\s*$", column):
+            return column.strip()
     return f"{column} ({unit})"
 
 
@@ -372,78 +387,387 @@ def profile_table(table: TableData, cleaned: pd.DataFrame, units: dict[str, str]
     }
 
 
+def _column_aliases(column: str) -> list[str]:
+    aliases = [str(column)]
+    unit_stripped = re.sub(r"\s*[\(\[][^\)\]]+[\)\]]\s*$", "", str(column)).strip()
+    if unit_stripped and unit_stripped != str(column):
+        aliases.append(unit_stripped)
+    return aliases
+
+
 def mentioned_columns(task_text: str, columns: Iterable[str]) -> list[str]:
-    return [column for column in columns if column.lower() in task_text.lower()]
+    """Return columns explicitly named in task text, in textual mention order.
+
+    Short ASCII identifiers require token boundaries: a column named ``x`` must
+    not be considered mentioned merely because the letter occurs in another word.
+    A unit suffix in parentheses/brackets may be omitted in the task wording.
+    """
+    mentions: list[tuple[int, str]] = []
+    for column in columns:
+        aliases = _column_aliases(column)
+        positions: list[int] = []
+        for alias in aliases:
+            if re.search(r"[A-Za-z0-9_]", alias) and alias.replace("_", "").isalnum():
+                match = re.search(r"(?<![A-Za-z0-9_])" + re.escape(alias) + r"(?![A-Za-z0-9_])", task_text, re.I)
+            else:
+                match = re.search(re.escape(alias), task_text, re.I)
+            if match:
+                positions.append(match.start())
+        if positions:
+            mentions.append((min(positions), str(column)))
+    return [column for _, column in sorted(mentions, key=lambda item: item[0])]
 
 
-def _pick(columns: list[str], mentioned: list[str], fallback: int = 0) -> str | None:
-    if mentioned:
-        return mentioned[0]
-    return columns[fallback] if len(columns) > fallback else None
+def statistical_semantics(case: dict[str, Any]) -> dict[str, Any]:
+    """Extract declared statistical semantics without inferring independence.
+
+    Only actual case values are consulted; output-contract descriptors are not
+    evidence. Conflicting declarations fail closed and are reported.
+    """
+    names = {
+        "design": {"design", "statistical_design", "analysis_design", "inference_design", "sampling_design"},
+        "paired": {"paired"},
+        "pair_id": {"pair_id", "pair_identifier", "matched_id"},
+        "subject_id": {"subject_id", "participant_id"},
+        "observation_unit": {"observation_unit", "sampling_unit", "independent_unit", "experimental_unit"},
+        "repeat_structure": {"repeat_structure", "replicate_structure", "repeated_structure", "repeated_measures", "independent_replicates"},
+        "replicate_id": {"replicate_id", "replicate_identifier"},
+    }
+    found: dict[str, list[Any]] = {key: [] for key in names}
+
+    def visit(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "output_contract":
+                    continue
+                normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                for target, candidates in names.items():
+                    if normalized in {re.sub(r"[^a-z0-9]", "", item) for item in candidates} and isinstance(value, (str, bool, int, float, dict)):
+                        found[target].append(value)
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit(case)
+    issues: list[str] = []
+
+    def distinct(target: str) -> list[Any]:
+        values = []
+        for value in found[target]:
+            marker = json.dumps(json_safe(value), sort_keys=True, ensure_ascii=False)
+            if marker not in {json.dumps(json_safe(item), sort_keys=True, ensure_ascii=False) for item in values}:
+                values.append(value)
+        return values
+
+    design_values: list[str] = []
+    for value in distinct("design"):
+        if not isinstance(value, str):
+            continue
+        normalized = value.lower()
+        if re.search(r"paired|within[- ]subject|repeated[- ]measures|matched|配对|受试者内|重复测量", normalized):
+            design_values.append("paired")
+        elif re.search(r"independent|between[- ]subject|unpaired|独立|非配对|受试者间", normalized):
+            design_values.append("independent")
+    paired_values = distinct("paired")
+    if any(value is True for value in paired_values):
+        design_values.append("paired")
+    design_values = sorted(set(design_values))
+    design = design_values[0] if len(design_values) == 1 else None
+    if len(design_values) > 1:
+        issues.append("Conflicting paired/independent design declarations.")
+
+    def unique_scalar(target: str) -> Any:
+        values = distinct(target)
+        if len(values) > 1:
+            issues.append(f"Conflicting {target} declarations: {values!r}.")
+            return None
+        return values[0] if values else None
+
+    pair_values = distinct("pair_id")
+    if design == "paired" and not pair_values:
+        pair_values = distinct("subject_id")
+    if len(pair_values) > 1:
+        issues.append(f"Conflicting pair_id declarations: {pair_values!r}.")
+    pair_id = pair_values[0] if len(pair_values) == 1 and isinstance(pair_values[0], str) else None
+    observation_unit = unique_scalar("observation_unit")
+    if not isinstance(observation_unit, str) or not observation_unit.strip():
+        if observation_unit is not None:
+            issues.append("observation_unit must be a non-empty string.")
+        observation_unit = None
+    repeat_values = distinct("repeat_structure")
+    replicate_values = distinct("replicate_id")
+    if len(repeat_values) > 1:
+        issues.append(f"Conflicting repeat_structure declarations: {repeat_values!r}.")
+    repeat_structure: Any = repeat_values[0] if len(repeat_values) == 1 else None
+    if repeat_structure is None and len(replicate_values) == 1:
+        repeat_structure = {"replicate_id": replicate_values[0]}
+    if design is None and not design_values and found["design"]:
+        issues.append("Design declaration does not unambiguously establish independent or paired inference.")
+    return {
+        "design": design,
+        "pair_id": pair_id,
+        "observation_unit": observation_unit,
+        "repeat_structure": repeat_structure,
+        "issues": issues,
+    }
+
+
+INTENT_PATTERNS = {
+    "correlation": re.compile(r"correlat|scatter|\b(?:spearman|pearson)\b|相关|散点|秩相关", re.I),
+    "time": re.compile(r"time[- ]series|\btrend\b|over time|against time|随时间|时间序列|趋势", re.I),
+    "distribution": re.compile(r"distribution|histogram|\becdf\b|分布|直方图", re.I),
+    "composition": re.compile(r"composition|proportion|frequency|count by|构成|占比|频数", re.I),
+    "comparison": re.compile(r"compar|group(?:ed)? by|across groups|between groups|比较|分组|组间", re.I),
+}
+
+
+def _intent_negated(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 45):start]
+    return bool(re.search(r"(?:do\s+not|don't|without|\bno\b|不要|不得|无需|不进行)[^.!?\n]*$", prefix, re.I))
+
+
+def _detect_intents(text: str) -> list[tuple[int, str]]:
+    matches: list[tuple[int, str]] = []
+    for kind, pattern in INTENT_PATTERNS.items():
+        match = pattern.search(text)
+        if match and not _intent_negated(text, match.start()):
+            matches.append((match.start(), kind))
+    kinds = {kind for _, kind in matches}
+    if "distribution" in kinds and "comparison" in kinds and not re.search(r"mean|average|raw observations?|confidence interval|\bCI\b|均值|平均|原始点|置信区间", text, re.I):
+        matches = [item for item in matches if item[1] != "comparison"]
+    return [item for item in sorted(matches) if not (item[1] == "comparison" and "distribution" in kinds and "comparison" not in {k for _, k in matches})]
+
+
+def intent_clauses(task_text: str) -> list[str]:
+    """Split explicit multi-figure clauses without splitting 'x and y'."""
+    primary = [part.strip(" \t-*") for part in re.split(r"(?:\r?\n+|[;。；]|\.\s+|\?|！|？)\s*", task_text) if part.strip(" \t-*")]
+    clauses: list[str] = []
+
+    def split_segment(segment: str) -> None:
+        conjunction = re.compile(
+            r"(?:\s+and\s+|\s+then\s+|，\s*并\s*|以及\s*|同时\s*|\+\s*)"
+            r"(?=(?:a\s+|an\s+|the\s+|show\s+|plot\s+|create\s+|draw\s+|compare\s+|比较\s*|绘制\s*)?"
+            r"(?:scatter|histogram|distribution|time[- ]series|trend|composition|frequency|compar|散点|直方图|分布|时间|趋势|构成|频数|比较))",
+            re.I,
+        )
+        for match in conjunction.finditer(segment):
+            left, right = segment[:match.start()].strip(), segment[match.end():].strip()
+            if left and right and _detect_intents(left) and _detect_intents(right):
+                split_segment(left)
+                split_segment(right)
+                return
+        clauses.append(segment.strip())
+
+    for segment in primary or ([task_text.strip()] if task_text.strip() else []):
+        split_segment(segment)
+    return clauses
+
+
+def requested_correlation_statistic(task_text: str) -> str:
+    """Resolve Spearman before the generic 'correlation coefficient' phrase."""
+    if re.search(r"spearman|rank[- ](?:order[- ])?correlation|斯皮尔曼|秩相关", task_text, re.I):
+        return "spearman"
+    if re.search(r"pearson|correlation coefficient|相关系数|皮尔逊", task_text, re.I):
+        return "pearson"
+    return "none"
+
+
+def _table_columns(frame: pd.DataFrame) -> tuple[list[str], list[str], list[str], list[str]]:
+    columns = [column for column in frame.columns if column not in INTERNAL_COLUMNS]
+    numeric = [column for column in columns if pd.api.types.is_numeric_dtype(frame[column])]
+    temporal = [column for column in columns if pd.api.types.is_datetime64_any_dtype(frame[column])]
+    if not temporal:
+        temporal = [column for column in numeric if re.search(r"(^|[_\s])(time|day|year|date)($|[_\s])|时间|日期", column, re.I)]
+    categorical = [column for column in columns if column not in numeric + temporal and frame[column].nunique(dropna=True) <= 30]
+    return columns, numeric, temporal, categorical
+
+
+def _one(values: list[str], role: str, reasons: list[str], required: bool = True) -> str | None:
+    values = list(dict.fromkeys(value for value in values if value is not None))
+    if len(values) == 1:
+        return values[0]
+    if len(values) > 1:
+        reasons.append(f"Ambiguous {role}: candidates={values}.")
+    elif required:
+        reasons.append(f"Missing explicitly resolvable {role}.")
+    return None
+
+
+def resolve_requirement(kind: str, evidence: str, cleaned: dict[str, pd.DataFrame], context_text: str | None = None) -> dict[str, Any]:
+    """Resolve one independently identified task requirement across all tables."""
+    candidates: list[dict[str, Any]] = []
+    for table_id, frame in cleaned.items():
+        if frame.empty:
+            continue
+        columns, numeric, temporal, categorical = _table_columns(frame)
+        mentioned = mentioned_columns(evidence, columns)
+        # Cardinality limits automatic grouping, not an explicitly named column;
+        # the renderer remains responsible for refusing an overplotted figure.
+        categorical = categorical + [column for column in mentioned if column not in numeric + temporal and column not in categorical]
+        candidates.append({"table_id": table_id, "frame": frame, "columns": columns, "numeric": numeric, "temporal": temporal, "categorical": categorical, "mentioned": mentioned})
+    if not candidates:
+        return {"status": "unresolved", "unresolved_reasons": ["No non-empty table supports this requirement."]}
+    mention_counts = [len(item["mentioned"]) for item in candidates]
+    if max(mention_counts, default=0) > 0:
+        candidates = [item for item, count in zip(candidates, mention_counts) if count == max(mention_counts)]
+    table_hints = [item["table_id"] for item in candidates if re.search(re.escape(item["table_id"]), evidence, re.I) or re.search(re.escape(item["table_id"].split("::")[0]), evidence, re.I)]
+    if len(set(table_hints)) == 1:
+        candidates = [item for item in candidates if item["table_id"] == table_hints[0]]
+
+    resolutions: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for item in candidates:
+        reasons: list[str] = []
+        numeric, temporal, categorical = item["numeric"], item["temporal"], item["categorical"]
+        mentioned_numeric = [column for column in item["mentioned"] if column in numeric]
+        mentioned_temporal = [column for column in item["mentioned"] if column in temporal]
+        mentioned_categorical = [column for column in item["mentioned"] if column in categorical]
+        mapping: dict[str, Any] = {}
+        if kind == "correlation":
+            variables = mentioned_numeric
+            if len(variables) != 2:
+                _one(variables, "x/y variable pair (name exactly two numeric columns)", reasons)
+            else:
+                directional = None
+                for y in variables:
+                    for x in variables:
+                        if x == y:
+                            continue
+                        y_names = "(?:" + "|".join(re.escape(alias) for alias in _column_aliases(y)) + ")"
+                        x_names = "(?:" + "|".join(re.escape(alias) for alias in _column_aliases(x)) + ")"
+                        pattern = y_names + r"\s+(?:versus|vs\.?|against|as a function of)\s+" + x_names
+                        if re.search(pattern, evidence, re.I):
+                            directional = (x, y)
+                if directional:
+                    mapping = {"x": directional[0], "y": directional[1]}
+                else:
+                    # Correlation is symmetric; textual mention order determines
+                    # display orientation only, not a numerical fallback.
+                    mapping = {"x": variables[0], "y": variables[1]}
+                optional_categorical = mentioned_categorical or mentioned_columns(context_text or evidence, categorical)
+                if len(optional_categorical) > 1:
+                    reasons.append(f"Ambiguous optional color/group mapping: {optional_categorical}.")
+                elif optional_categorical:
+                    mapping["group"] = optional_categorical[0]
+        elif kind == "distribution":
+            value = _one(mentioned_numeric, "distribution value", reasons, required=bool(mentioned_numeric))
+            if not mentioned_numeric and len(numeric) == 1:
+                value = numeric[0]
+            elif not mentioned_numeric and len(numeric) != 1:
+                reasons.append(f"Distribution value is not named and the table has {len(numeric)} numeric candidates.")
+            mapping = {"value": value}
+            if len(mentioned_categorical) > 1:
+                reasons.append(f"Ambiguous distribution group: {mentioned_categorical}.")
+            elif mentioned_categorical:
+                mapping["group"] = mentioned_categorical[0]
+        elif kind == "comparison":
+            value = _one(mentioned_numeric, "comparison value", reasons, required=bool(mentioned_numeric))
+            if not mentioned_numeric and len(numeric) == 1:
+                value = numeric[0]
+            elif not mentioned_numeric and len(numeric) != 1:
+                reasons.append(f"Comparison value is not named and the table has {len(numeric)} numeric candidates.")
+            group = _one(mentioned_categorical, "comparison group", reasons, required=bool(mentioned_categorical))
+            if not mentioned_categorical and len(categorical) == 1:
+                group = categorical[0]
+            elif not mentioned_categorical and len(categorical) != 1:
+                reasons.append(f"Comparison group is not named and the table has {len(categorical)} categorical candidates.")
+            mapping = {"group": group, "value": value}
+        elif kind == "time":
+            time_column = _one(mentioned_temporal, "time column", reasons, required=bool(mentioned_temporal))
+            if not mentioned_temporal and len(temporal) == 1:
+                time_column = temporal[0]
+            elif not mentioned_temporal and len(temporal) != 1:
+                reasons.append(f"Time column is not named and the table has {len(temporal)} temporal candidates.")
+            value_candidates = [column for column in mentioned_numeric if column != time_column]
+            value = _one(value_candidates, "time-series value", reasons, required=bool(value_candidates))
+            remaining = [column for column in numeric if column != time_column]
+            if not value_candidates and len(remaining) == 1:
+                value = remaining[0]
+            elif not value_candidates and len(remaining) != 1:
+                reasons.append(f"Time-series value is not named and has {len(remaining)} candidates.")
+            mapping = {"time": time_column, "value": value}
+            if len(mentioned_categorical) > 1:
+                reasons.append(f"Ambiguous time-series group: {mentioned_categorical}.")
+            elif mentioned_categorical:
+                mapping["group"] = mentioned_categorical[0]
+        elif kind == "composition":
+            category = _one(mentioned_categorical, "composition category", reasons, required=bool(mentioned_categorical))
+            if not mentioned_categorical and len(categorical) == 1:
+                category = categorical[0]
+            elif not mentioned_categorical and len(categorical) != 1:
+                reasons.append(f"Composition category is not named and has {len(categorical)} candidates.")
+            mapping = {"category": category}
+        else:
+            reasons.append(f"Unsupported or unclear figure intent {kind!r}.")
+        if reasons or any(value is None for value in mapping.values()):
+            failures.append(f"{item['table_id']}: " + " ".join(reasons))
+        else:
+            resolutions.append({"status": "resolved", "source": item["table_id"], "variables": mapping, "unresolved_reasons": []})
+    if len(resolutions) == 1:
+        return resolutions[0]
+    if len(resolutions) > 1:
+        return {"status": "unresolved", "unresolved_reasons": ["Multiple input tables satisfy the requirement without a unique source mapping: " + ", ".join(item["source"] for item in resolutions)]}
+    return {"status": "unresolved", "unresolved_reasons": failures or ["No unique variable/source mapping could be resolved."]}
+
+
+def task_requirements(task_text: str, cleaned: dict[str, pd.DataFrame]) -> list[dict[str, Any]]:
+    """Build the requested-figure denominator directly from task.md clauses."""
+    requirements: list[dict[str, Any]] = []
+    for clause in intent_clauses(task_text):
+        for _, kind in _detect_intents(clause):
+            resolved = resolve_requirement(kind, clause, cleaned, context_text=task_text)
+            requirements.append({"requirement_id": f"REQ-{len(requirements) + 1:03d}", "type": kind, "evidence": clause.strip(), **resolved})
+    if not requirements and re.search(r"plot|figure|visuali[sz]|chart|绘图|图件|可视化", task_text, re.I):
+        requirements.append({"requirement_id": "REQ-001", "type": "unknown", "evidence": task_text.strip(), "status": "unresolved", "unresolved_reasons": ["No supported figure type could be determined from the task text."]})
+    # Identical intent/evidence duplicates are one request, not extra figures.
+    unique: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for requirement in requirements:
+        key = (requirement["type"], requirement["evidence"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(requirement)
+    for index, requirement in enumerate(unique, start=1):
+        requirement["requirement_id"] = f"REQ-{index:03d}"
+    return unique
 
 
 def auto_specification(case: dict[str, Any], task_text: str, tables: dict[str, TableData], cleaned: dict[str, pd.DataFrame], units: dict[str, str]) -> dict[str, Any]:
     figures: list[dict[str, Any]] = []
-    text_lower = task_text.lower()
-    for table_id, frame in cleaned.items():
-        if frame.empty:
-            continue
-        profile_columns = [column for column in frame.columns if column not in INTERNAL_COLUMNS]
-        numeric = [column for column in profile_columns if pd.api.types.is_numeric_dtype(frame[column])]
-        temporal = [column for column in profile_columns if pd.api.types.is_datetime64_any_dtype(frame[column])]
-        mentioned = mentioned_columns(task_text, profile_columns)
-        categorical = [column for column in profile_columns if column not in numeric + temporal and (frame[column].nunique(dropna=True) <= 30 or column in mentioned)]
-        mentioned_numeric = [column for column in mentioned if column in numeric]
-        mentioned_categorical = [column for column in mentioned if column in categorical]
-        mentioned_temporal = [column for column in mentioned if column in temporal]
-        if not temporal:
-            temporal_candidates = [column for column in numeric if re.search(r"(^|[_\s])(time|day|year|date)($|[_\s])|时间|日期", column, re.I)]
-            temporal = temporal_candidates
-            mentioned_temporal = [column for column in mentioned if column in temporal]
-        base: dict[str, Any] = {"source": table_id, "seed": 20261214, "formats": ["png", "svg"], "dpi": 300, "width_in": 7.2, "height_in": 4.5}
-        if re.search(r"correlat|scatter|相关|散点", text_lower) and len(numeric) >= 2:
-            x = _pick(numeric, mentioned_numeric, 0)
-            y_candidates = [column for column in mentioned_numeric if column != x]
-            y = _pick([column for column in numeric if column != x], y_candidates, 0)
-            figures.append({**base, "id": "correlation", "type": "correlation", "x": x, "y": y, "group": _pick(categorical, mentioned_categorical, 0) if mentioned_categorical else None, "statistic": "pearson" if re.search(r"pearson|correlation coefficient|相关系数", text_lower) else "none"})
-        elif re.search(r"trend|time series|over time|随时间|时间序列|趋势", text_lower) and temporal and numeric:
-            time = _pick(temporal, mentioned_temporal, 0)
-            values = [column for column in numeric if column != time]
-            value = _pick(values, [column for column in mentioned_numeric if column != time], 0)
-            figures.append({**base, "id": "time_trend", "type": "time", "time": time, "value": value, "group": _pick(categorical, mentioned_categorical, 0) if mentioned_categorical else None, "aggregation": "none", "error": "95% CI"})
-        elif re.search(r"distribution|histogram|ecdf|分布|直方图", text_lower) and numeric:
-            value = _pick(numeric, mentioned_numeric, 0)
-            figures.append({**base, "id": "distribution", "type": "distribution", "value": value, "group": _pick(categorical, mentioned_categorical, 0) if mentioned_categorical else None})
-        elif re.search(r"composition|proportion|frequency|count by|构成|占比|频数", text_lower) and categorical:
-            category = _pick(categorical, mentioned_categorical, 0)
-            figures.append({**base, "id": "composition", "type": "composition", "category": category, "aggregation": "count"})
-        elif re.search(r"compar|group|across|between|比较|分组|组间", text_lower) and numeric and categorical:
-            group = _pick(categorical, mentioned_categorical, 0)
-            value = _pick(numeric, mentioned_numeric, 0)
-            figures.append({**base, "id": "group_comparison", "type": "comparison", "group": group, "value": value, "mark": "point", "aggregation": "mean", "error": "95% CI"})
-        else:
-            if temporal and len(numeric) >= 1:
-                time = temporal[0]
-                values = [column for column in numeric if column != time]
-                if values:
-                    figures.append({**base, "id": "time_trend", "type": "time", "time": time, "value": values[0], "aggregation": "none", "error": "95% CI"})
-            elif len(numeric) >= 2 and not categorical:
-                figures.append({**base, "id": "correlation", "type": "correlation", "x": numeric[0], "y": numeric[1], "statistic": "none"})
-            elif numeric and categorical:
-                figures.append({**base, "id": "group_comparison", "type": "comparison", "group": categorical[0], "value": numeric[0], "mark": "point", "aggregation": "mean", "error": "95% CI"})
-            elif numeric:
-                figures.append({**base, "id": "distribution", "type": "distribution", "value": numeric[0]})
-            elif categorical:
-                figures.append({**base, "id": "composition", "type": "composition", "category": categorical[0], "aggregation": "count"})
-        if figures:
-            break
+    requirements = task_requirements(task_text, cleaned)
+    semantics = statistical_semantics(case)
     significance_requested = bool(re.search(r"significance test|hypothesis test|p[ -]?value|显著性检验|假设检验", task_text, re.I)) and not bool(re.search(r"no significance|without significance|do\s+not\s+(?:perform|conduct|report|include|use)(?:\s+\w+){0,3}\s+(?:a\s+)?(?:significance|hypothesis)|不进行显著|未进行显著|不要.*显著|无需.*显著", task_text, re.I))
-    observation_unit = case.get("observation_unit") if isinstance(case, dict) else None
-    for figure in figures:
-        figure["inference"] = {"requested": significance_requested, "design": "independent", "observation_unit": observation_unit, "test": "welch", "multiple": "holm", "style": "p"}
+    default_ids = {"correlation": "correlation", "time": "time_trend", "distribution": "distribution", "comparison": "group_comparison", "composition": "composition"}
+    used_ids: set[str] = set()
+    for requirement in requirements:
+        if requirement["status"] != "resolved":
+            continue
+        kind = requirement["type"]
+        base: dict[str, Any] = {"source": requirement["source"], "seed": 20261214, "formats": ["png", "svg"], "dpi": 300, "width_in": 7.2, "height_in": 4.5, "requirement_id": requirement["requirement_id"]}
+        figure_id = default_ids[kind]
+        if figure_id in used_ids:
+            figure_id = f"{figure_id}_{requirement['requirement_id'].lower()}"
+        used_ids.add(figure_id)
+        variables = dict(requirement["variables"])
+        if kind == "correlation":
+            figure = {**base, "id": figure_id, "type": "correlation", **variables, "statistic": requested_correlation_statistic(task_text)}
+        elif kind == "time":
+            explicit_mean = bool(re.search(r"\bmean\b|\baverage\b|均值|平均", requirement["evidence"], re.I))
+            figure = {**base, "id": figure_id, "type": "time", **variables, "aggregation": "mean" if explicit_mean else "none", "error": "95% CI", "observation_unit": semantics["observation_unit"], "repeat_structure": semantics["repeat_structure"]}
+        elif kind == "distribution":
+            figure = {**base, "id": figure_id, "type": "distribution", **variables}
+        elif kind == "composition":
+            figure = {**base, "id": figure_id, "type": "composition", **variables, "aggregation": "count"}
+        else:
+            figure = {**base, "id": figure_id, "type": "comparison", **variables, "mark": "point", "aggregation": "mean", "error": "95% CI"}
+        requirement["figure_id"] = figure_id
+        figure["inference"] = {"requested": significance_requested, "design": semantics["design"], "pair_id": semantics["pair_id"], "observation_unit": semantics["observation_unit"], "test": "welch", "multiple": "holm", "style": "p", "semantics_issues": semantics["issues"]}
         figure["units"] = {}
         figure["duplicate_policy"] = "retain"
-    return {"version": 1, "seed": 20261214, "max_figures": 6, "figures": figures}
+        figures.append(figure)
+    unresolved = [{"requirement_id": item["requirement_id"], "type": item["type"], "evidence": item["evidence"], "reasons": item["unresolved_reasons"]} for item in requirements if item["status"] == "unresolved"]
+    return {"version": 1, "seed": 20261214, "max_figures": 6, "figures": figures, "task_requirements": requirements, "unresolved": unresolved}
 
 
 def apply_filters(frame: pd.DataFrame, filters: list[dict[str, Any]] | None) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
@@ -608,52 +932,62 @@ def holm_adjust(p_values: list[float]) -> list[float]:
 
 def perform_inference(frame: pd.DataFrame, group: str, value: str, specification: dict[str, Any]) -> dict[str, Any]:
     if not specification or not specification.get("requested", False):
-        return {"performed": False, "reason": "No significance test performed: not requested by the task/specification.", "tests": []}
+        return {"status": "not_requested", "performed": False, "reason": "No significance test performed: not requested by the task/specification.", "tests": []}
+    semantics_issues = specification.get("semantics_issues") or []
+    if semantics_issues:
+        return {"status": "needs_review", "performed": False, "reason": "No significance test performed: statistical semantics require review: " + " ".join(str(item) for item in semantics_issues), "tests": []}
     design = specification.get("design")
     observation_unit = specification.get("observation_unit")
     if design not in {"independent", "paired"} or not observation_unit:
-        return {"performed": False, "reason": "No significance test performed: observation unit and independent/paired design were not established.", "tests": []}
+        return {"status": "needs_review", "performed": False, "reason": "No significance test performed: observation unit and independent/paired design were not established.", "tests": []}
     groups = frame[group].drop_duplicates().tolist()
     if len(groups) < 2:
-        return {"performed": False, "reason": "No significance test performed: fewer than two observed groups.", "tests": []}
+        return {"status": "needs_review", "performed": False, "reason": "No significance test performed: fewer than two observed groups.", "tests": []}
     try:
         from scipy import stats
     except ImportError:
-        return {"performed": False, "reason": "No significance test performed: SciPy unavailable.", "tests": []}
+        return {"status": "needs_review", "performed": False, "reason": "No significance test performed: SciPy unavailable.", "tests": []}
     tests: list[dict[str, Any]] = []
     if design == "paired":
         pair_id = specification.get("pair_id")
         if not pair_id or pair_id not in frame:
-            return {"performed": False, "reason": "No significance test performed: paired design lacks a valid pair identifier.", "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No significance test performed: paired design lacks a valid pair identifier.", "tests": []}
         if len(groups) != 2:
-            return {"performed": False, "reason": "No significance test performed: paired implementation requires exactly two conditions; no unadjusted multi-condition test substituted.", "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No significance test performed: paired implementation requires exactly two conditions; no unadjusted multi-condition test substituted.", "tests": []}
         if frame.duplicated([pair_id, group]).any():
-            return {"performed": False, "reason": "No significance test performed: duplicate pair-condition observations prevent one-to-one pairing.", "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No significance test performed: duplicate pair-condition observations prevent one-to-one pairing.", "tests": []}
         wide = frame.pivot(index=pair_id, columns=group, values=value).dropna()
         if len(wide) < 3:
-            return {"performed": False, "reason": "No significance test performed: fewer than three complete pairs.", "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No significance test performed: fewer than three complete pairs.", "tests": []}
         a, b = wide[groups[0]].astype(float), wide[groups[1]].astype(float)
         if np.allclose(a - b, 0):
-            return {"performed": False, "reason": "No significance test performed: paired differences have zero variance.", "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No significance test performed: paired differences have zero variance.", "tests": []}
         shapiro = stats.shapiro(a - b)
         if shapiro.pvalue < 0.05:
-            return {"performed": False, "reason": "No paired t-test performed: Shapiro–Wilk check of paired differences was p < 0.05; no unrequested alternative substituted.", "assumption": {"shapiro_p": shapiro.pvalue}, "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No paired t-test performed: Shapiro–Wilk check of paired differences was p < 0.05; no unrequested alternative substituted.", "assumption": {"shapiro_p": shapiro.pvalue}, "tests": []}
         result = stats.ttest_rel(a, b)
-        tests.append({"contrast": [json_safe(groups[0]), json_safe(groups[1])], "test": "paired Student t-test", "n_pairs": int(len(wide)), "statistic": float(result.statistic), "p_value": float(result.pvalue), "p_adjusted": float(result.pvalue), "multiple_comparison": "single contrast", "assumptions": {"shapiro_difference_p": float(shapiro.pvalue)}})
+        pair_records = []
+        for pair_value in wide.index:
+            source_rows = {
+                str(group_value): int(frame.loc[(frame[pair_id] == pair_value) & (frame[group] == group_value), ROW_ID].iloc[0])
+                for group_value in groups
+            }
+            pair_records.append({"pair_id": json_safe(pair_value), "source_rows": source_rows, "difference_first_minus_second": float(wide.loc[pair_value, groups[0]] - wide.loc[pair_value, groups[1]])})
+        tests.append({"contrast": [json_safe(groups[0]), json_safe(groups[1])], "test": "paired Student t-test", "n_pairs": int(len(wide)), "statistic": float(result.statistic), "p_value": float(result.pvalue), "p_adjusted": float(result.pvalue), "multiple_comparison": "single contrast", "pairs": pair_records, "assumptions": {"shapiro_difference_p": float(shapiro.pvalue)}})
     else:
         subsets = [frame.loc[frame[group] == item, value].astype(float) for item in groups]
         if any(len(subset) < 3 for subset in subsets):
-            return {"performed": False, "reason": "No significance test performed: at least one group has fewer than three observations, so distribution assumptions cannot be checked adequately.", "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No significance test performed: at least one group has fewer than three observations, so distribution assumptions cannot be checked adequately.", "tests": []}
         if any(subset.nunique() < 2 for subset in subsets):
-            return {"performed": False, "reason": "No significance test performed: at least one group has zero variance, so the requested t/ANOVA assumptions and test statistic are not evaluable.", "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No significance test performed: at least one group has zero variance, so the requested t/ANOVA assumptions and test statistic are not evaluable.", "tests": []}
         shapiro_values = [stats.shapiro(subset).pvalue if len(subset) <= 5000 else None for subset in subsets]
         if any(value is not None and value < 0.05 for value in shapiro_values):
-            return {"performed": False, "reason": "No t/ANOVA significance test performed: Shapiro–Wilk check was p < 0.05 in at least one group; no unrequested alternative substituted.", "assumptions": {"shapiro_p_by_group": shapiro_values}, "tests": []}
+            return {"status": "needs_review", "performed": False, "reason": "No t/ANOVA significance test performed: Shapiro–Wilk check was p < 0.05 in at least one group; no unrequested alternative substituted.", "assumptions": {"shapiro_p_by_group": shapiro_values}, "tests": []}
         requested_test = specification.get("test", "welch")
         if len(groups) > 2 and requested_test == "anova":
             levene = stats.levene(*subsets, center="median")
             if levene.pvalue < 0.05:
-                return {"performed": False, "reason": "No ordinary ANOVA performed: Levene check was p < 0.05; no unrequested alternative substituted.", "tests": []}
+                return {"status": "needs_review", "performed": False, "reason": "No ordinary ANOVA performed: Levene check was p < 0.05; no unrequested alternative substituted.", "tests": []}
             omnibus = stats.f_oneway(*subsets)
             tests.append({"contrast": "omnibus", "test": "one-way ANOVA", "statistic": float(omnibus.statistic), "p_value": float(omnibus.pvalue), "p_adjusted": float(omnibus.pvalue), "multiple_comparison": "single omnibus test", "assumptions": {"shapiro_p_by_group": shapiro_values, "levene_p": float(levene.pvalue)}})
         for left in range(len(groups)):
@@ -664,7 +998,7 @@ def perform_inference(frame: pd.DataFrame, group: str, value: str, specification
         adjusted = holm_adjust([float(tests[index]["p_value"]) for index in pairwise_indices])
         for index, p_adjusted in zip(pairwise_indices, adjusted):
             tests[index]["p_adjusted"] = p_adjusted
-    return {"performed": True, "observation_unit": observation_unit, "design": design, "family_size": len([test for test in tests if isinstance(test["contrast"], list)]), "tests": tests}
+    return {"status": "complete", "performed": True, "observation_unit": observation_unit, "design": design, "pair_id": specification.get("pair_id") if design == "paired" else None, "family_size": len([test for test in tests if isinstance(test["contrast"], list)]), "tests": tests}
 
 
 def correlation_statistic(frame: pd.DataFrame, x: str, y: str, method: str) -> dict[str, Any]:

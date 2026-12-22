@@ -19,16 +19,16 @@ python3 /skills/weekly-skill/scripts/visualize.py inspect \
   --input /input --work /app/work
 ```
 
-Read `/app/work/inspection.json` and `/app/work/plot-spec.auto.json`. Check source load errors, actual row counts, inferred types, missing and nonfinite counts, finite numeric observations, duplicate counts, units, and the proposed figure. Do not dump full tables into the conversation.
+Read `/app/work/inspection.json`, `/app/work/plot-spec.auto.json`, and the independent `task_requirements` registry. Check source load errors, actual row counts, inferred types, missing and nonfinite counts, finite numeric observations, duplicate counts, units, every proposed figure, and every unresolved requirement. The requirement denominator comes from `/input/task.md`, not from the generated figure list. Do not dump full tables into the conversation.
 
 ## 2. Confirm the minimum figure specification
 
-If the automatic specification matches the task, use it directly. Otherwise copy `plot-spec.auto.json` to `/app/work/plot-spec.json` and change only the necessary source, columns, figure type, filters, units, intervals, inference design, panel labels, or export settings. The schema and figure-choice rules are in [references/method.md](references/method.md).
+If the automatic specification matches every task requirement, use it directly. Otherwise copy `plot-spec.auto.json` to `/app/work/plot-spec.json` and change only the necessary source, columns, figure type, filters, units, intervals, inference design, panel labels, or export settings. Preserve each `requirement_id`. The schema and figure-choice rules are in [references/method.md](references/method.md). Never drop an unresolved requirement from the denominator or choose an arbitrary numeric column to make the run appear complete.
 
 - **Group comparison:** raw points + mean and 95% CI by default; deterministic horizontal separation avoids the mean's exact x position, including n=1 and odd-n groups, so a raw point is not hidden beneath the mean marker. Use points/intervals rather than bars when group differences are the focus.
-- **Time:** chronologically ordered lines, never unordered categories. Repeated time keys require an explicit mean/interval summary.
+- **Time:** chronologically ordered lines, never unordered categories. With repeated time/group keys, `aggregation="none"` preserves raw points without connecting lines and forces honest partial; it never silently averages. Mean aggregation and SD/SE/CI require explicit `aggregation="mean"`, an independent replicate `observation_unit`, and a declared repeat structure. Lines break at observed intermediate time keys lacking finite observations; no interpolation bridges those gaps.
 - **Distribution:** histogram for adequate samples, individual points when any group has n<5.
-- **Relationship:** complete-pair scatter; use categorical color + shape or a continuous sequential color scale according to the variable type.
+- **Relationship:** complete-pair scatter; use categorical color + shape or a continuous sequential color scale according to the variable type. Spearman is recognized before generic “correlation coefficient”; captions use Pearson `r` versus Spearman `ρ` correctly. A generic “correlation”/scatter request alone does not add an unrequested coefficient.
 - **Composition:** horizontal zero-baseline bars, not a default pie chart. Any remainder aggregation must remain explicit and source-row traceable.
 
 Bars encoding magnitude must include zero. Do not use a non-zero baseline to exaggerate bar lengths, meaningless dual axes, or stacking that hides the requested comparison. Log requests require a reason and positive plotted values after complete-case handling. Missing units must be shown as `unit not reported`, not invented.
@@ -56,7 +56,7 @@ Do not hand-write a second set of means, SD/SE/CI, sample sizes, p-values, or ca
 
 ## 4. Apply statistical guards
 
-Do not perform significance testing unless the task explicitly requests it. Negated requests such as “do not perform a significance test” mean no test. A requested test also needs an established observation unit and independent/paired design. Paired tests require a valid pair identifier and exactly two conditions. Multi-group pairwise tests use Holm adjustment over the full figure family.
+Do not perform significance testing unless the task explicitly requests it. Negated requests such as “do not perform a significance test” mean no test. A requested test also needs an established observation unit and independent/paired design read from actual case/spec semantics; never default to independent. Paired tests additionally require a valid `pair_id` and exactly two conditions. Missing or conflicting semantics produce `inference.status="needs_review"`, preserve the descriptive figure, and make the run partial. Multi-group pairwise tests use Holm adjustment over the full figure family.
 
 If sample size, variance, pairing, or distributional prerequisites are inadequate, preserve the descriptive figure and record why no test was performed. Never add decorative stars, substitute an unrequested test, mislabel SD as SE/CI, or infer pairing from row order. See [references/method.md](references/method.md) for the implemented tests and assumptions.
 
@@ -75,11 +75,11 @@ python3 /skills/weekly-skill/scripts/visualize.py verify \
 
 Review `/app/output/result.json`, `figures/`, `captions.md`, `captions/`, `plot-data/`, `data/`, `quality/`, `code/`, `run-spec.json`, and `reproduce.sh`. `verify` checks current hashes/freshness, real PNG dimensions/DPI, finite-observation accounting, captions, series/error definitions, comparison statistics recomputed from archived cleaned data, strict JSON numbers, and the archived output contract recursively.
 
-`complete` is valid only when every requested figure and required analysis/export completed; a legal finite-only figure with explicitly accounted exclusions can still be complete. `partial` preserves real artifacts and identifies unmet requests, truncation, font/export failures, visual collisions, or inference limitations. `no_data` is used for empty/unreadable inputs; never substitute a blank successful image. `run` and `verify` both return exit code 0 only for `complete`, and exit code 2 otherwise.
+`complete` is valid only when every requirement in the independent task.md registry has a corresponding complete figure and every required analysis/export completed; unresolved, missing, partial, or failed requirements prevent `complete`. A legal finite-only figure with explicitly accounted exclusions can still be complete. `partial` preserves real artifacts and identifies unmet requests, unresolved variable/source mappings, truncation, font/export failures, visual collisions, or inference limitations. `no_data` is used for empty/unreadable inputs; never substitute a blank successful image. `run` and `verify` both return exit code 0 only for `complete`, and exit code 2 otherwise.
 
 The result is constructed by contract projection, not by deleting extra keys afterward. With `additionalProperties: false`, only declared properties are emitted, including at nested objects and array items. Case-supplied custom fields such as a non-empty `custom_note` are preserved verbatim. Unknown optional fields remain null and are listed in `quality/contract-validation.json`; when the contract is open they are also identified in `uncertainty`. A required but unpopulated field is recorded by full path and forces consistent `partial` status rather than fabricated content or contract-extra keys.
 
-The default seed is 20261214 and the hard rendering bound is six figures. Keep tool output compact and avoid unnecessary re-renders under the 64-request/900-second budget. The script requires Python 3.10+, NumPy, pandas, Matplotlib, SciPy, and Pillow; Excel additionally requires openpyxl. It performs no downloads and records actual runtime versions and fonts. Missing dependencies or fonts require an honest failure, not an undeclared installation or false success.
+The default seed is 20261214 and the hard rendering bound is six figures. Keep tool output compact and avoid unnecessary re-renders under the 64-request/900-second budget. The script requires Python 3.10+, NumPy, pandas, Matplotlib, SciPy, and Pillow; `.xlsx` additionally requires openpyxl and legacy `.xls` requires xlrd, with format-specific load errors rather than false empty data. It performs no downloads and records actual runtime versions and fonts. Missing dependencies or fonts require an honest failure, not an undeclared installation or false success.
 
 ## Minimal synthetic example
 
