@@ -440,6 +440,14 @@ def check_svg(svg_path: Path, figure: dict, spec: dict, style: dict, asset_by_id
     for key, expected in (("data-case-id", spec["case_id"]), ("data-figure-id", spec["figure_id"]), ("data-style-id", spec["style_id"])):
         if root.attrib.get(key) != expected:
             errors.append(f"{spec['figure_id']}: SVG {key} mismatch")
+    background = next((node for node in root.findall(".//{*}rect") if node.attrib.get("id") == "background"), None)
+    if background is not None and background.attrib.get("fill") != style.get("background", "#FFFFFF"):
+        errors.append(f"{spec['figure_id']}: SVG background differs from series background")
+    marker = next((node for node in root.findall(".//{*}marker") if node.attrib.get("id") == "arrow"), None)
+    if marker is not None:
+        marker_path = next(iter(marker.findall("./{*}path")), None)
+        if marker_path is not None and marker_path.attrib.get("fill") != style.get("line", {}).get("color", "#263746"):
+            errors.append(f"{spec['figure_id']}: arrow marker fill differs from series line color")
     labels = {node.attrib.get("data-label-id"): node for node in root.findall(".//{*}text") if node.attrib.get("data-label-id")}
     expected_labels = {label["text_id"]: label for label in spec["labels"]}
     if set(labels) != set(expected_labels):
@@ -489,6 +497,27 @@ def check_svg(svg_path: Path, figure: dict, spec: dict, style: dict, asset_by_id
                 errors.append(f"{spec['figure_id']}: node {node['node_id']} must embed exactly one declared asset")
             elif expected_hash and images[0].attrib.get("data-sha256") != expected_hash:
                 errors.append(f"{spec['figure_id']}: node {node['node_id']} embedded pixels/vector differ from declared asset hash")
+        elif node.get("shape"):
+            shape = node["shape"]
+            kind = shape.get("type", "rect")
+            if kind not in {"rect", "circle", "ellipse"}:
+                errors.append(f"{spec['figure_id']}: node {node['node_id']} uses unsupported shape {kind}")
+            else:
+                primitives = [child for child in list(group) if child.tag == f"{{{SVG_NS}}}{kind}"]
+                if len(primitives) != 1:
+                    errors.append(f"{spec['figure_id']}: node {node['node_id']} must contain exactly one editable {kind}")
+                else:
+                    primitive = primitives[0]
+                    line = style.get("line", {})
+                    expected_fill = shape.get("fill", "none")
+                    expected_stroke = shape.get("stroke", line.get("color", "#263746"))
+                    expected_width = str(shape.get("stroke_width", line.get("width", 2)))
+                    if primitive.attrib.get("fill") != expected_fill:
+                        errors.append(f"{spec['figure_id']}: node {node['node_id']} shape fill differs from spec")
+                    if primitive.attrib.get("stroke") != expected_stroke:
+                        errors.append(f"{spec['figure_id']}: node {node['node_id']} shape stroke differs from series style")
+                    if primitive.attrib.get("stroke-width") != expected_width:
+                        errors.append(f"{spec['figure_id']}: node {node['node_id']} shape stroke-width differs from series style")
     if root.findall(".//{*}image"): 
         warnings.append(f"{spec['figure_id']}: SVG contains embedded raster image(s); only labels, edges, groups, and added vector shapes are editable")
     if figure.get("requires", {}).get("editable_svg"):
@@ -504,6 +533,7 @@ def cmd_check(args) -> None:
     style = load_json(args.style)
     output_dir = Path(args.output_dir).resolve()
     spec_dir = Path(args.spec_dir).resolve()
+    render_record_dir = Path(args.render_record_dir).resolve() if args.render_record_dir else None
     errors: list[str] = []
     warnings: list[str] = []
     case_id = inventory.get("case_id")
@@ -691,6 +721,23 @@ def cmd_check(args) -> None:
                         errors.append(str(exc))
                 elif figure["requires"].get("editable_svg"):
                     check_svg(path, figure, spec, style, asset_by_id, errors, warnings)
+            if render_record_dir:
+                record_path = render_record_dir / f"{fid}.json"
+                if not record_path.is_file():
+                    errors.append(f"{fid}: render record missing: {record_path.name}")
+                else:
+                    record = load_json(record_path)
+                    if record.get("figure_id") != fid or record.get("record_type") != "deterministic_svg_composition_not_image_generation":
+                        errors.append(f"{fid}: render record identity mismatch")
+                    if record.get("spec_sha256") != sha256_file(spec_path):
+                        errors.append(f"{fid}: render record spec hash mismatch; re-render from the current spec")
+                    for kind in ("svg", "png"):
+                        relative = figure["outputs"].get(kind)
+                        if not relative:
+                            continue
+                        path = safe_output(output_dir, relative)
+                        if path.is_file() and record.get(f"{kind}_sha256") != sha256_file(path):
+                            errors.append(f"{fid}: render record {kind.upper()} hash mismatch; delivered {kind.upper()} is stale or edited")
         except (ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
             errors.append(f"{fid}: {exc}")
     expected_figures = {figure.get("figure_id") for figure in inventory.get("figures", [])}
@@ -709,6 +756,7 @@ def cmd_check(args) -> None:
             errors.append(f"delivered {filename} differs from validated source")
     report = {"ok": not errors, "case_id": case_id, "errors": errors, "warnings": warnings,
               "figures_expected": len(expected_figures), "generation_records": len(generation_records),
+              "render_records_checked": bool(render_record_dir),
               "note": "Passing these rules does not replace visual comparison with every original and the series contact sheet."}
     write_json(args.report, report)
     print(json.dumps(report, ensure_ascii=False))
@@ -918,6 +966,7 @@ def parser() -> argparse.ArgumentParser:
     check.add_argument("--generation-log")
     check.add_argument("--require-generation", action="store_true")
     check.add_argument("--report", required=True)
+    check.add_argument("--render-record-dir", help="optional directory of per-figure render records; binds current spec and delivered SVG/PNG hashes")
     check.set_defaults(func=cmd_check)
     result = sub.add_parser("validate-result", help="validate exact case_id and a case-specific output contract")
     result.add_argument("--case", default="/input/case.json")

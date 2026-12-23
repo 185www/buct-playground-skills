@@ -67,7 +67,7 @@ Write and deliver `/app/output/asset-map.json`; keep the validated source in wor
 
 Write and deliver `/app/output/style.json`. It must contain the same `case_id`, a unique `style_id`, the explicit reference requirements, and semantic bindings for object rendering, icons, line/arrow rules, font family/size/weight, background, panels, and legends. `text_roles` may define title/label/condition variants. Explicit case and reference rules take precedence over aesthetic preferences and over every example in this Skill.
 
-The renderer reads `font`, `text_roles`, `line`, `arrow`, and `background`. The checker compares `style_requirements` as a deep subset and verifies actual SVG text and connector attributes. Changing only the configuration while leaving stale pixels is not a pass.
+The renderer reads `font`, `text_roles`, `line`, `arrow`, and `background`. The checker compares `style_requirements` as a deep subset and verifies actual SVG text, connector attributes, background fill, arrow-marker fill, and editable primitive shape fill/stroke/stroke-width (`shape` values or `line` defaults). Changing only the configuration while leaving stale pixels is not a pass.
 
 ## Figure specification
 
@@ -113,6 +113,25 @@ Append only after an observed tool call. Save the exact prompt first. A successf
 ```
 
 Use `status: failed` with the real error and no output for a failed call. Every `generation_record_ids` or `asset_generation_record_ids` reference must resolve to a real successful log entry with a matching output hash; use an empty list for a supplied asset with no in-run generation claim. `record` verifies paths and hashes; it cannot prove a call happened, so the agent must not write hypothetical records.
+
+## Per-figure render record
+
+`render --render-record` writes one record per figure; `check --render-record-dir` (optional) binds the current spec and delivered SVG/PNG to it. A mismatch means stale output: rerun `render` and `check`; never edit the record by hand. Omit the flag only when an explicitly partial run has no rendered figure.
+
+```json
+{
+  "figure_id": "F01",
+  "record_type": "deterministic_svg_composition_not_image_generation",
+  "spec": "/app/work/figure-specs/F01.json",
+  "spec_sha256": "hash-of-current-spec",
+  "svg": "/app/output/figures/F01.svg",
+  "svg_sha256": "hash-of-delivered-svg",
+  "png": "/app/output/figures/F01.png",
+  "png_sha256": "hash-of-delivered-png",
+  "renderer": "cairosvg",
+  "dimensions": [1200, 675]
+}
+```
 
 ## Result contract and process status
 

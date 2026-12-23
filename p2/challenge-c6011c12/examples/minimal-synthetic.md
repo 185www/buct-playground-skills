@@ -26,6 +26,7 @@ python3 "$S/scripts/serieskit.py" check \
   --assets /app/work/asset-map.json --style /app/work/style.json \
   --spec-dir /app/work/figure-specs --output-dir /app/output \
   --generation-log /app/work/generation-log.jsonl --require-generation \
+  --render-record-dir /app/work/render-records \
   --report /app/work/validation-report.json
 python3 "$S/scripts/serieskit.py" validate-result \
   --case /input/case.json --result /app/output/result.json \
@@ -36,4 +37,4 @@ python3 "$S/scripts/serieskit.py" contact-sheet \
   --output /app/work/series-contact-sheet.png
 ```
 
-Use `--schema` only when the case contract is not directly supported JSON Schema. If the current case supplies different paths or fields, those replace this example. A successful render is not evidence that a model generated anything; the separately verified real tool record and visual review are required.
+Use `--schema` only when the case contract is not directly supported JSON Schema. Use `--render-record-dir` when per-figure render records exist; a spec/SVG/PNG hash mismatch means the delivered file is stale and must be rerendered. If the current case supplies different paths or fields, those replace this example. A successful render is not evidence that a model generated anything; the separately verified real tool record and visual review are required.

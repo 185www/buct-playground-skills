@@ -27,15 +27,16 @@ Open every original beside every final PNG, then open the series contact sheet. 
 | Topology | every edge source/target and arrowhead direction; no new mechanism or conclusion |
 | Layout | horizontal/vertical axis and flow direction; panels, legends, scale bars and required alignment |
 | Text | every original label, number, unit, subscript/superscript; condition/annotation bound to the correct node rather than merely present elsewhere; no generated typo or glyph box |
-| Rendering | readable PNG, no clipping, overlap, unintended masks, stale pixels, or watermark band in the delivered scientific content |
+| Rendering | readable PNG, no clipping, overlap, unintended masks, stale pixels, or watermark band in the delivered scientific content; editable shape fills/strokes, background, and arrow marker follow `style.json` |
 | Editability | SVG text is `<text>`, connectors are vector elements, node groups exist; embedded rasters and other limits are stated |
+| Render provenance | the per-figure render record binds the current spec and the delivered SVG/PNG hashes; rerender after any spec or output edit |
 | Series | semantic drawing, icon language, palette, line/dash/arrow, font, background and new-figure style reuse |
 
 Specific defects require a minimal fix and regression. Do not compensate for a failed visual review by adding more JSON fields or by claiming that automatic checks prove zero non-target change.
 
 ## Negative tests and comparison
 
-Before freezing a reusable implementation, inject at least: cross-figure asset substitution, missing node, reversed layout, changed arrow, ignored reference color, old style on an added figure, generated/SVG typo, bitmap-only fake editable SVG, nonexistent asset path, and a forbidden field in a closed result. Require both a nonzero exit and the intended diagnostic. Preserve the positive control.
+Before freezing a reusable implementation, inject at least: cross-figure asset substitution, missing node, reversed layout, changed arrow, ignored reference color, old style on an added figure, generated/SVG typo, bitmap-only fake editable SVG, nonexistent asset path, stale PNG/spec after render, changed editable-shape/background/arrow-marker style, and a forbidden field in a closed result. Require both a nonzero exit and the intended diagnostic. Preserve the positive control.
 
 For a with-Skill/without-Skill comparison, use the same synthetic input, requirements, available tools, and independent output directories. Compare objective mismatches, scientific changes, style inconsistency, and missing deliverables. Report model/tool differences and single-run limits; do not convert the exercise into a platform score.
 
