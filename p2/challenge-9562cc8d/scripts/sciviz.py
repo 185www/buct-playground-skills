@@ -465,9 +465,9 @@ def statistical_semantics(case: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(value, str):
             continue
         normalized = value.lower()
-        if re.search(r"paired|within[- ]subject|repeated[- ]measures|matched|配对|受试者内|重复测量", normalized):
+        if re.search(r"paired|within[- ](?:subject|participant)s?|repeated[- ]measures|matched|配对|受试者内|重复测量", normalized):
             design_values.append("paired")
-        elif re.search(r"independent|between[- ]subject|unpaired|独立|非配对|受试者间", normalized):
+        if re.search(r"independent|between[- ](?:subject|participant)s?|unpaired|独立|非配对|受试者间", normalized):
             design_values.append("independent")
     paired_values = distinct("paired")
     if any(value is True for value in paired_values):
