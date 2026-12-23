@@ -67,29 +67,106 @@ def merge_agent_rules(base: dict[str, Any], overlay: dict[str, Any], path: str =
 
 
 def unwrap_config(value: Any) -> dict[str, Any]:
+    """Unwrap documented/nested rule envelopes without discarding sibling clauses."""
     if not isinstance(value, dict):
         return {}
     result = deepcopy(value)
-    for key in ("data_dictionary", "dictionary", "cleaning_workorder", "workorder"):
+    for key in ("data_dictionary", "dictionary", "cleaning_workorder", "workorder", "rules"):
         if isinstance(result.get(key), dict):
             result = deep_merge(unwrap_config(result[key]), result)
     return result
 
 
+def output_contract_parts(contract: Any) -> tuple[dict[str, dict[str, Any]], list[str], bool, bool]:
+    """Normalize properties/direct/fields/list contracts while retaining closure and required."""
+    if not isinstance(contract, (dict, list)) or not contract:
+        return {}, [], False, False
+    item_required: set[str] = set()
+    closed = isinstance(contract, dict) and contract.get("additionalProperties") is False
+    if isinstance(contract, list):
+        raw_properties: Any = contract
+    elif isinstance(contract.get("properties"), dict):
+        raw_properties = contract["properties"]
+    elif "fields" in contract and isinstance(contract.get("fields"), (dict, list)):
+        raw_properties = contract["fields"]
+    else:
+        raw_properties = {key: value for key, value in contract.items()
+                          if key not in ("$schema", "type", "required", "additionalProperties", "title", "description")}
+    properties: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_properties, dict):
+        for key, value in raw_properties.items():
+            properties[str(key)] = deepcopy(value) if isinstance(value, dict) else {}
+    elif isinstance(raw_properties, list):
+        for item in raw_properties:
+            if isinstance(item, str):
+                properties[item] = {}
+                continue
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name", item.get("field", item.get("key")))
+            if name is None and len(item) == 1:
+                name, schema_value = next(iter(item.items()))
+                properties[str(name)] = deepcopy(schema_value) if isinstance(schema_value, dict) else {}
+                continue
+            if name is None:
+                continue
+            schema_value = deepcopy(item.get("schema", {})) if isinstance(item.get("schema", {}), dict) else {}
+            for key, value in item.items():
+                if key not in ("name", "field", "key", "schema", "required"):
+                    schema_value[key] = deepcopy(value)
+            properties[str(name)] = schema_value
+            if item.get("required") is True:
+                item_required.add(str(name))
+    required = contract.get("required") if isinstance(contract, dict) else None
+    if not isinstance(required, list):
+        required = list(properties) if not item_required else [name for name in properties if name in item_required]
+    return properties, [str(item) for item in required], closed, "case_id" in properties
+
+
+def numeric_leaf_paths(value: Any, path: str = "") -> list[str]:
+    if isinstance(value, (int, Decimal)) and not isinstance(value, bool):
+        return [path]
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found.extend(numeric_leaf_paths(item, f"{path}/{str(key).replace('~', '~0').replace('/', '~1')}"))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(numeric_leaf_paths(item, f"{path}/{index}"))
+    return found
+
+
+def value_at_pointer(value: Any, pointer: str) -> Any:
+    for token in pointer.lstrip("/").split("/") if pointer.lstrip("/") else []:
+        token = token.replace("~1", "/").replace("~0", "~")
+        value = value[int(token)] if isinstance(value, list) else value[token]
+    return value
+
+
+def output_relative_path(output: Path, value: Any) -> Path:
+    candidate = Path(str(value))
+    resolved = candidate.resolve() if candidate.is_absolute() else (output / candidate).resolve()
+    root = output.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError(f"Evidence path escapes output root: {value}")
+    return resolved
+
+
 def normalize_fields(config: dict[str, Any]) -> dict[str, Any]:
     result = deepcopy(config)
-    fields = result.get("fields", result.get("columns", result.get("metrics", {})))
     normalized: dict[str, Any] = {}
-    if isinstance(fields, dict):
-        for name, rule in fields.items():
-            normalized[str(name)] = deepcopy(rule) if isinstance(rule, dict) else {"description": str(rule)}
-    elif isinstance(fields, list):
-        for rule in fields:
-            if not isinstance(rule, dict):
-                continue
-            name = rule.get("name", rule.get("field", rule.get("column", rule.get("metric"))))
-            if name is not None:
-                normalized[str(name)] = deepcopy(rule)
+    for container in ("metrics", "columns", "fields"):
+        fields = result.get(container, {})
+        if isinstance(fields, dict):
+            for name, rule in fields.items():
+                normalized[str(name)] = deepcopy(rule) if isinstance(rule, dict) else {"description": str(rule)}
+        elif isinstance(fields, list):
+            for rule in fields:
+                if not isinstance(rule, dict):
+                    continue
+                name = rule.get("name", rule.get("field", rule.get("column", rule.get("metric"))))
+                if name is not None:
+                    normalized[str(name)] = deepcopy(rule)
     result["fields"] = normalized
     for section in ("qc_rules", "unit_rules"):
         rules = result.get(section, {})
@@ -266,6 +343,11 @@ class Engine:
         self.fatal = False
         self.closed_case_id_conflict = False
         self.overrides: dict[str, Any] = {}
+        self.override_evidence: dict[str, Any] = {}
+        self.markdown_rule_files: list[dict[str, Any]] = []
+        self.agent_rules_valid = False
+        self.preflight_failed = False
+        self.preflight_written = False
         self._missing_policy_keys: set[tuple[str, str, str]] = set()
         self._load_case_and_manifest()
 
@@ -334,22 +416,15 @@ class Engine:
     def contract_parts(self) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
         self.closed_case_id_conflict = False
         contract = self.case.get("output_contract", {})
-        if not isinstance(contract, dict) or not contract:
+        if not isinstance(contract, (dict, list)) or not contract:
             names = ["case_id", "status", "cleaned_records", "quality_report", "sources", "uncertainty", "change_records", "artifacts"]
             return {name: {} for name in names}, names, False
-        raw_properties = contract.get("properties")
-        if not isinstance(raw_properties, dict):
-            raw_properties = {key: value for key, value in contract.items()
-                              if key not in ("$schema", "type", "required", "additionalProperties", "title", "description")}
-        properties = {str(key): (deepcopy(value) if isinstance(value, dict) else {}) for key, value in raw_properties.items()}
-        closed = contract.get("additionalProperties") is False
-        if "case_id" not in properties:
+        properties, required, closed, case_id_declared = output_contract_parts(contract)
+        if not case_id_declared:
             self.closed_case_id_conflict = closed
-            properties = {"case_id": {}, **properties}  # mandatory Harbor field; a closed-contract conflict below blocks success
-        required = contract.get("required")
-        if not isinstance(required, list):
-            required = list(properties)
-        return properties, [str(item) for item in required], closed
+            properties = {"case_id": {}, **properties}
+            required = ["case_id", *[item for item in required if item != "case_id"]]
+        return properties, required, closed
 
     def uncertainty_values(self) -> list[str]:
         values = [f"{item['category']}: {item['message']}" for item in self.issues if not item.get("resolved")]
@@ -393,7 +468,8 @@ class Engine:
         unknown_required: list[str] = []
         artifact_names = ["cleaned.csv", "excluded_records.csv", "raw_records.jsonl", "audit_records.jsonl",
                           "change_records.jsonl", "missingness.csv", "duplicate_review.json", "quality_report.json",
-                          "quality_report.md", "resolved_rules.json", "provenance.json", "independent_verification.json"]
+                          "quality_report.md", "resolved_rules.json", "analysis_evidence.json", "rule_preflight.json",
+                          "next_action.txt", "provenance.json", "independent_verification.json"]
         for path in (sorted(self.output.iterdir()) if self.output.is_dir() else []):
             if path.is_file() and path.suffix.lower() in (".docx", ".pptx", ".xlsx", ".svg", ".pdf", ".png", ".html", ".py", ".sql") and path.name not in artifact_names:
                 artifact_names.append(path.name)
@@ -448,6 +524,96 @@ class Engine:
     def discover_rule_files(self, role: str) -> list[Path]:
         return [self.input_root / item["path"] for item in self.manifest if item["role"] == role]
 
+    def write_rule_skeleton(self) -> None:
+        """Create a located, non-answer transcription template for Markdown rules."""
+        if not self.markdown_rule_files or self.agent_rules_valid:
+            return
+        first = self.markdown_rule_files[0]
+        skeleton = {
+            "source_locator": first["source_locator"],
+            "additional_source_locators": [item["source_locator"] for item in self.markdown_rule_files[1:20]],
+            "rules": {
+                "table": None,
+                "missing_output": "NA",
+                "primary_key": [],
+                "duplicates": {"exact": "review", "conflict": "review"},
+                "fields": {
+                    "REPLACE_WITH_SOURCE_FIELD_NAME": {
+                        "type": None,
+                        "missing_tokens": {},
+                        "unit_column": None,
+                        "target_unit": None,
+                        "conversions": [],
+                        "qc": {},
+                    }
+                },
+            },
+            "transcription_instructions": {
+                "destination": str(self.work / "agent_rules.json"),
+                "required": "Replace placeholders only with source-backed clauses; retain source_locator; delete the placeholder field when no field rule is stated.",
+                "not_answers": "Nulls, empty rules and placeholder names are interface markers, not scientific defaults.",
+            },
+        }
+        atomic_json(self.work / "agent_rules.skeleton.json", skeleton)
+
+    def rule_preflight(self) -> None:
+        """Bounded preflight with exactly one next action and explicit unbound failures."""
+        problems: list[dict[str, Any]] = []
+        if self.markdown_rule_files and not self.agent_rules_valid:
+            for item in self.markdown_rule_files[:20]:
+                problems.append({"kind": "unbound_markdown_rule", "source": item["path"],
+                                 "message": "Referenced Markdown rule has no valid agent_rules.json binding"})
+        definitions = self.config.get("rule_definitions", self.config.get("definitions", {}))
+        bound_names = set(self.config.get("fields", {}))
+        if isinstance(definitions, dict):
+            bound_names.update(str(key) for key in definitions)
+        references: list[Any] = []
+        for key in ("rule_ref", "rule_refs"):
+            references.extend(as_list(self.config.get(key)))
+        operations = self.config.get("operations", self.config.get("steps", []))
+        if isinstance(operations, list):
+            for operation in operations[:200]:
+                if not isinstance(operation, dict):
+                    continue
+                references.extend(as_list(operation.get("rule_ref", operation.get("$ref"))))
+                field = operation.get("field", operation.get("column", operation.get("metric")))
+                if field is not None:
+                    rule = self.field_rule(self.config, str(field))
+                    if not rule:
+                        problems.append({"kind": "unbound_operation_field", "field": str(field),
+                                         "message": "Operation references a field without any executable rule binding"})
+        for reference in references[:200]:
+            name = str(reference).split("/")[-1]
+            if name and name not in bound_names:
+                problems.append({"kind": "unbound_rule_reference", "reference": str(reference),
+                                 "message": "Referenced rule is not present in fields/rule_definitions"})
+        declared_headers = {header for table in self.table_manifest for header in table.get("headers", [])}
+        for key in self.primary_key(self.config):
+            if declared_headers and key not in declared_headers:
+                problems.append({"kind": "unbound_primary_key", "field": key,
+                                 "message": "Declared primary-key field is absent from every selected input table"})
+        problems = problems[:100]
+        if problems:
+            self.preflight_failed = True
+            for problem in problems:
+                self.issue("rule_unresolved", problem["message"], **{key: value for key, value in problem.items() if key != "message"})
+        if problems and self.markdown_rule_files:
+            next_action = ("Bind every referenced rule from its actual source; for Markdown use "
+                           f"{self.work / 'agent_rules.skeleton.json'} to write {self.work / 'agent_rules.json'}, then rerun run")
+        elif problems:
+            next_action = ("Bind every referenced rule in its actual JSON rule source or remove the unresolved reference; "
+                           f"inspect {self.output / 'rule_preflight.json'} and rerun run")
+        elif self.issues:
+            next_action = f"Inspect {self.output / 'review_required.json'} and resolve the first source-backed blocker, then rerun run"
+        else:
+            next_action = f"Read {self.output / 'result.json'} and {self.output / 'independent_verification.json'}; no rule transcription is pending"
+        payload = {"status": "failed" if problems or self.fatal else "passed", "problem_count": len(problems),
+                   "bounded": True, "problem_limit": 100, "problems": problems,
+                   "markdown_sources": self.markdown_rule_files[:20], "next_action": next_action}
+        atomic_json(self.output / "rule_preflight.json", payload)
+        atomic_text(self.output / "next_action.txt", next_action + "\n")
+        self.preflight_written = True
+
     def load_rules(self) -> None:
         combined: dict[str, Any] = {}
         for role in ("dictionary", "workorder"):
@@ -463,7 +629,14 @@ class Engine:
                         config = translate_operations(unwrap_config(raw_rule_value))
                         self.rule_documents.append({"role": role, "path": path.name, "value": raw_rule_value})
                     else:
-                        self.issue("unsupported_task", f"{role} {path.name} is not machine-readable JSON/YAML/CSV/TSV/XLSX; transcribe its actual rules with locators to agent_rules.json", source=path.name)
+                        relative = path.relative_to(self.input_root).as_posix()
+                        try:
+                            line_count = len(path.read_text(encoding="utf-8-sig").splitlines())
+                        except Exception:
+                            line_count = 0
+                        locator = f"{relative} lines 1-{line_count}" if line_count else relative
+                        self.markdown_rule_files.append({"role": role, "path": relative, "source_locator": locator,
+                                                         "sha256": sha256_file(path)})
                         continue
                     combined = deep_merge(combined, config)
                     self.rule_sources.append({"role": role, "path": path.name, "sha256": sha256_file(path)})
@@ -485,9 +658,11 @@ class Engine:
                     self.issue("rule_conflict", f"Agent-transcribed rule conflicts with existing dictionary/workorder at {conflict}; existing clause retained")
                 self.rule_sources.append({"role": "agent_transcribed_rules", "path": str(agent_path),
                                           "sha256": sha256_file(agent_path), "source_locator": source_locator})
+                self.agent_rules_valid = True
             except Exception as exc:
                 self.issue("rule_unresolved", f"Cannot use agent_rules.json: {exc}")
         self.config = normalize_fields(combined)
+        self.write_rule_skeleton()
 
     def selected_tables(self) -> list[tuple[Path, dict[str, Any]]]:
         explicit: list[tuple[Path, dict[str, Any]]] = []
@@ -1203,6 +1378,7 @@ class Engine:
         missing_headers = ["table_id", "record_id", "field", "source_locator", "original_value", "normalized_value", "category", "reason", "change_id"]
         atomic_text(self.output / "missingness.csv", csv_bytes(missing_headers, self.missingness))
         atomic_json(self.output / "duplicate_review.json", self.duplicate_groups)
+        self.write_analysis_evidence()
         atomic_json(self.output / "review_required.json", [item for item in self.issues if not item.get("resolved")])
         atomic_json(self.output / "resolved_rules.json", {"rules": self.config, "rule_sources": self.rule_sources})
         self.make_quality()
@@ -1223,20 +1399,72 @@ class Engine:
             "started_at": self.started, "finished_at": utc_now(), "python": platform.python_version(),
             "random_seed": None, "randomness_used": False})
         core_names = ["raw_records.jsonl", "cleaned.csv", "excluded_records.csv", "audit_records.jsonl", "change_records.jsonl",
-                      "missingness.csv", "duplicate_review.json", "review_required.json", "resolved_rules.json", "quality_report.json", "quality_report.md", "provenance.json"]
+                      "missingness.csv", "duplicate_review.json", "review_required.json", "resolved_rules.json", "analysis_evidence.json",
+                      "rule_preflight.json", "next_action.txt", "quality_report.json", "quality_report.md", "provenance.json"]
         atomic_json(self.output / "run_state.json", {"case_id": self.case_id, "input_fingerprint": self.input_fingerprint(),
                     "core_sha256": {name: sha256_file(self.output / name) for name in core_names}})
+
+    @staticmethod
+    def evidence_bindings(value: Any) -> list[dict[str, Any]]:
+        if not value:
+            return []
+        if isinstance(value, dict) and isinstance(value.get("bindings"), list):
+            return [item for item in value["bindings"] if isinstance(item, dict)]
+        if isinstance(value, dict):
+            return [value]
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        return []
+
+    def validate_override_evidence(self) -> None:
+        """Every non-core numeric override needs independent code and a recomputed value path."""
+        for key, value in self.overrides.items():
+            paths = numeric_leaf_paths(value)
+            if not paths:
+                continue
+            bindings = self.evidence_bindings(self.override_evidence.get(key))
+            for value_path in paths:
+                matches = [item for item in bindings if str(item.get("value_path", "")) == value_path]
+                if len(matches) != 1:
+                    self.issue("contract_evidence_error", f"Numeric override {key}{value_path or ' (scalar)'} is an isolated literal; provide exactly one recompute_path and code_path binding", field=key, value_path=value_path)
+                    continue
+                binding = matches[0]
+                try:
+                    recompute = str(binding["recompute_path"])
+                    code = binding["code_path"]
+                    file_name, separator, pointer = recompute.partition("#")
+                    if not separator or Path(file_name).name in ("result.json", "analysis_evidence.json"):
+                        raise ValueError("recompute_path must be an independent output JSON file plus JSON Pointer")
+                    source_path = output_relative_path(self.output, file_name)
+                    code_path = output_relative_path(self.output, code)
+                    if code_path.suffix.lower() not in (".py", ".sql") or not code_path.is_file() or code_path.stat().st_size == 0:
+                        raise ValueError("code_path must name a nonempty .py or .sql recomputation artifact")
+                    observed = value_at_pointer(load_json(source_path), pointer)
+                    expected = value_at_pointer(value, value_path)
+                    if not isinstance(observed, (int, Decimal)) or isinstance(observed, bool) or Decimal(observed) != Decimal(expected):
+                        raise ValueError(f"recomputed value {observed!r} differs from override {expected!r}")
+                except Exception as exc:
+                    self.issue("contract_evidence_error", f"Numeric override {key}{value_path or ' (scalar)'} evidence is not reproducible: {exc}", field=key, value_path=value_path)
+
+    def write_analysis_evidence(self) -> None:
+        atomic_json(self.output / "analysis_evidence.json", self.override_evidence)
 
     def load_overrides(self) -> None:
         path = self.work / "result_overrides.json"
         if not path.is_file():
+            self.override_evidence = {}
             return
         try:
             value = load_json(path)
             if not isinstance(value, dict):
                 raise ValueError("root must be an object")
+            envelope = "values" in value or "evidence" in value
+            override_values = value.get("values", {}) if envelope else value
+            self.override_evidence = value.get("evidence", {}) if envelope else {}
+            if not isinstance(override_values, dict) or not isinstance(self.override_evidence, dict):
+                raise ValueError("values and evidence must be objects")
             properties, _, _ = self.contract_parts()
-            for key, item in value.items():
+            for key, item in override_values.items():
                 if key.lower() in RESERVED_CONTRACT_FIELDS:
                     self.issue("contract_write_conflict", f"Agent override cannot replace deterministic field {key}")
                 elif key not in properties:
@@ -1245,9 +1473,11 @@ class Engine:
                     schema_errors = validate_json_schema(item, properties[key], key)
                     for error in schema_errors:
                         self.issue("contract_type_error", f"Override field {error}")
-                    # Retain the actual invalid value for independent diagnosis, but
-                    # the issues above and recursive verifier prevent false success.
                     self.overrides[key] = item
+            for key in self.override_evidence:
+                if key not in self.overrides:
+                    self.issue("contract_evidence_error", f"Evidence field {key} has no corresponding override", field=key)
+            self.validate_override_evidence()
         except Exception as exc:
             self.issue("contract_type_error", f"Cannot read result_overrides.json: {exc}")
 
@@ -1309,10 +1539,24 @@ class Engine:
             self.load_rules()
             self.load_overrides()
             self.read_all_tables()
+            self.rule_preflight()
             self.process_duplicates()
         except Exception as exc:
             self.fatal = True
             self.issue("tool_failure", f"Unexpected cleaning failure; completed records preserved: {type(exc).__name__}: {exc}")
+            if not self.preflight_written:
+                try:
+                    self.rule_preflight()
+                except Exception as preflight_exc:
+                    fallback_action = (f"Inspect {self.output / 'review_required.json'}, repair the input or rule files, "
+                                       "then rerun run")
+                    payload = {"status": "failed", "problem_count": 1, "bounded": True, "problem_limit": 100,
+                               "problems": [{"kind": "preflight_tool_failure",
+                                             "message": f"Rule preflight could not complete: {type(preflight_exc).__name__}: {preflight_exc}"}],
+                               "markdown_sources": [], "next_action": fallback_action}
+                    atomic_json(self.output / "rule_preflight.json", payload)
+                    atomic_text(self.output / "next_action.txt", fallback_action + "\n")
+                    self.preflight_written = True
         try:
             return self.finish()
         except Exception as exc:
@@ -1379,6 +1623,10 @@ def finalize(input_root: Path, work: Path, output: Path) -> int:
         engine.load_overrides()
         if engine.issues:
             raise ValueError("Input/override errors block finalization: " + "; ".join(item["message"] for item in engine.issues))
+        engine.write_analysis_evidence()
+        if "analysis_evidence.json" in state.get("core_sha256", {}):
+            state["core_sha256"]["analysis_evidence.json"] = sha256_file(output / "analysis_evidence.json")
+            atomic_json(output / "run_state.json", state)
         properties, required, _ = engine.contract_parts()
         if engine.closed_case_id_conflict:
             raise ValueError("Closed output_contract omits globally required case_id")

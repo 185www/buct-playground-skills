@@ -15,6 +15,8 @@
 | `duplicate_review.json` | 精确重复、主键冲突、近似候选和受保护差异组；含 key_valid 与缺失语义 |
 | `quality_report.json` / `.md` | 输入/最终/排除行数、逐字段缺失分子分母及类别、重复组、转换、QC 与交叉核对 |
 | `resolved_rules.json` | 本次实际执行的合并规则和规则来源哈希 |
+| `rule_preflight.json` / `next_action.txt` | 最多 100 项的规则绑定预检及唯一下一步；Markdown 骨架在实际 work 目录，不含预制答案 |
+| `analysis_evidence.json` | 非核心数值字段对应的复算代码路径、独立 JSON 指针及嵌套 value_path |
 | `review_required.json` | 材料缺失、规则不明、冲突、不支持任务等未决事项 |
 | `provenance.json` | 输入哈希、编码/分隔符、规则、决策文件、实际 Skill 脚本哈希、Python 版本与当前状态 |
 | `run_state.json` | 输入指纹和核心文件哈希，用于阻止陈旧结果被重新标成功 |
@@ -29,15 +31,19 @@
 校验器不导入清洗器，重新读取输入和最终 CSV/JSONL：
 
 - 重算输入指纹与核心文件哈希；
+- 直接回读 CSV/TSV/TXT/JSON/JSONL 源单元格，并在 openpyxl 可用时独立回读 XLSX 源单元格（按 sheet 与源记录号核对），按真实列名核对 raw/audit/change 原值及 locator；列交换和空行偏移不改变绑定；
+- XLSX 独立回读使用与清洗读取器相同且已披露的规范化：原生时间转 ISO 文本，openpyxl 的 IEEE double 数值按最短往返十进制文本转 Decimal；结果在 `metrics.source_oracle.checked_xlsx_records` 中计数；
+- 从实际 JSON rule locator 比较单位因子/偏移/方向、QC 限值/动作及主键，不以 `resolved_rules.json` 自证；`metrics.rule_oracle` 列出已读 JSON 规则来源与未做值核验的非 JSON 规则来源；
 - 核对原始、保留、排除集合及行分区；
 - 从 missingness 明细重算每字段缺失数、类别分布、分母和缺失率；
 - 从重复组与审计核对保留/排除关系，禁止已排除记录出现 retained 动作；
 - 从 change 记录重算转换数并用独立精确算术复核公式；
 - 验证规则 JSON Pointer 实际可解析；
 - 对实际使用的 `records`、`cleaned_records`、`cleaned_data`、`rows` 别名逐记录逐字段比较到同一最终 CSV，空单元格也不能省略嵌入键；对质量报告、change 对象/ID 和来源做内容等值比较；
-- 检查合同精确键集、递归 required/JSON 类型/additionalProperties、精确 case_id 和 success 门禁；按 lineage 映射分别核对源 `record_id` 与内部行 ID。
+- 检查 `properties`、直接字典、`fields` 和列表四种合同的精确键集、递归 required/JSON 类型/additionalProperties、精确 case_id 和 success 门禁；按 lineage 映射分别核对源 `record_id` 与内部行 ID；
+- 拒绝没有复算证据的孤立非核心数值，并核对代码文件、独立 JSON 指针及实际数值。
 
-校验器通过只证明上述已检查项目一致，不证明科学规则本身完整或隐藏评分结果。
+XLSX 源单元格 oracle 依赖 openpyxl；缺失 openpyxl 或 XLSX 单表读取失败时，该表进入 `source_oracle.unsupported_tables`，相关记录进入 `unsupported_raw_records`。CSV/YAML/XLSX 等非 JSON 规则文档的规则值仍不在独立 rule oracle 的完整覆盖范围内，报告用 `rule_oracle.non_json_value_unverified_sources`、`unverified_explicit_unit_rules`、`unverified_qc_rules` 披露；任意 `.py`/`.sql` 仅检查存在、路径与数值一致，verifier 不执行其代码。校验器通过只证明上述已检查项目一致，不证明科学规则本身完整、任意分析代码语义正确或隐藏评分结果。
 
 ## 状态与退出码
 

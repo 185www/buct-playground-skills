@@ -6,6 +6,8 @@ import argparse
 import csv
 import hashlib
 import json
+import math
+from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,190 @@ def jsonl(path: Path) -> list[dict[str, Any]]:
 def read_csv(path: Path) -> list[dict[str, str]]:
     with path.open(encoding="utf-8", newline="") as handle:
         return list(csv.DictReader(handle))
+
+
+def read_source_rows(path: Path, table: dict[str, Any]) -> tuple[list[str], dict[int, dict[str, Any]]]:
+    """Read actual CSV/JSON cells by source record number and header name."""
+    suffix = path.suffix.lower()
+    if suffix in (".json", ".jsonl"):
+        if suffix == ".jsonl":
+            value = [json_loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        else:
+            value = load_json(path)
+        if isinstance(value, dict):
+            for key in ("records", "rows", "data"):
+                if isinstance(value.get(key), list):
+                    value = value[key]
+                    break
+        if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+            raise ValueError("JSON source is not an array of objects")
+        headers: list[str] = []
+        for row in value:
+            for key in row:
+                if key not in headers:
+                    headers.append(key)
+        return headers, {index: {key: row.get(key) for key in headers} for index, row in enumerate(value, start=1)}
+    if suffix not in (".csv", ".tsv", ".txt"):
+        raise ValueError(f"Independent source oracle supports CSV/JSON only, not {suffix}")
+    encoding = table.get("encoding") or "utf-8-sig"
+    text = path.read_bytes().decode(encoding)
+    delimiter = table.get("delimiter")
+    if delimiter is None:
+        if suffix == ".tsv":
+            delimiter = "\t"
+        else:
+            try:
+                delimiter = csv.Sniffer().sniff(text[:16384], delimiters=",;\t|").delimiter
+            except csv.Error:
+                delimiter = ","
+    reader = csv.reader(text.splitlines(keepends=True), delimiter=delimiter, strict=True)
+    matrix = list(reader)
+    if not matrix:
+        raise ValueError("Source table has no header")
+    headers = [str(item) for item in matrix[0]]
+    rows = {index: dict(zip(headers, values)) for index, values in enumerate(matrix[1:], start=2) if values}
+    return headers, rows
+
+
+def xlsx_cell_value(value: Any) -> Any:
+    """Match the cleaner's declared XLSX cell normalization, independently computed."""
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite XLSX numeric cell")
+        return Decimal(str(value))
+    return value
+
+
+def read_xlsx_sheets(path: Path) -> dict[str, tuple[list[str], dict[int, dict[str, Any]]]]:
+    """Independent XLSX reread via openpyxl; returns sheet -> (headers, row-number map)."""
+    try:
+        import openpyxl  # type: ignore
+    except ImportError as exc:
+        raise ModuleNotFoundError("XLSX source oracle requires openpyxl") from exc
+    workbook = openpyxl.load_workbook(path, read_only=True, data_only=False)
+    sheets: dict[str, tuple[list[str], dict[int, dict[str, Any]]]] = {}
+    try:
+        for sheet in workbook.worksheets:
+            values = [list(row) for row in sheet.iter_rows(values_only=True)]
+            if not values:
+                sheets[sheet.title] = ([], {})
+                continue
+            headers = [str(item) if item is not None else "" for item in values[0]]
+            if not headers or all(not header.strip() for header in headers):
+                raise ValueError(f"XLSX sheet {sheet.title} has a missing header row")
+            if any(not header.strip() for header in headers):
+                raise ValueError(f"XLSX sheet {sheet.title} has a blank column name")
+            if len(set(headers)) != len(headers):
+                raise ValueError(f"XLSX sheet {sheet.title} has duplicate column names")
+            rows: dict[int, dict[str, Any]] = {}
+            for row_number, row in enumerate(values[1:], start=2):
+                padded = list(row[:len(headers)]) + [None] * max(0, len(headers) - len(row))
+                rows[row_number] = {key: xlsx_cell_value(value) for key, value in zip(headers, padded)}
+            sheets[sheet.title] = (headers, rows)
+    finally:
+        workbook.close()
+    return sheets
+
+
+def pointer_value(value: Any, pointer: str) -> Any:
+    for token in pointer.lstrip("/").split("/") if pointer.lstrip("/") else []:
+        token = token.replace("~1", "/").replace("~0", "~")
+        value = value[int(token)] if isinstance(value, list) else value[token]
+    return value
+
+
+def numeric_paths(value: Any, path: str = "") -> list[str]:
+    if isinstance(value, (int, Decimal)) and not isinstance(value, bool):
+        return [path]
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            escaped = str(key).replace("~", "~0").replace("/", "~1")
+            found.extend(numeric_paths(item, f"{path}/{escaped}"))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(numeric_paths(item, f"{path}/{index}"))
+    return found
+
+
+def normalized_contract(contract: Any) -> tuple[dict[str, dict[str, Any]], list[str], bool, bool]:
+    if not isinstance(contract, (dict, list)) or not contract:
+        return {}, [], False, False
+    closed = isinstance(contract, dict) and contract.get("additionalProperties") is False
+    if isinstance(contract, list):
+        raw = contract
+    elif isinstance(contract.get("properties"), dict):
+        raw = contract["properties"]
+    elif "fields" in contract and isinstance(contract.get("fields"), (dict, list)):
+        raw = contract["fields"]
+    else:
+        raw = {key: value for key, value in contract.items()
+               if key not in ("$schema", "type", "required", "additionalProperties", "title", "description")}
+    properties: dict[str, dict[str, Any]] = {}
+    item_required: set[str] = set()
+    if isinstance(raw, dict):
+        properties = {str(key): value if isinstance(value, dict) else {} for key, value in raw.items()}
+    else:
+        for item in raw:
+            if isinstance(item, str):
+                properties[item] = {}
+            elif isinstance(item, dict):
+                name = item.get("name", item.get("field", item.get("key")))
+                if name is None and len(item) == 1:
+                    name, schema = next(iter(item.items()))
+                    properties[str(name)] = schema if isinstance(schema, dict) else {}
+                elif name is not None:
+                    schema = dict(item.get("schema", {})) if isinstance(item.get("schema", {}), dict) else {}
+                    schema.update({key: value for key, value in item.items() if key not in ("name", "field", "key", "schema", "required")})
+                    properties[str(name)] = schema
+                    if item.get("required") is True:
+                        item_required.add(str(name))
+    required = contract.get("required") if isinstance(contract, dict) else None
+    if not isinstance(required, list):
+        required = list(properties) if not item_required else [key for key in properties if key in item_required]
+    return properties, [str(key) for key in required], closed, "case_id" in properties
+
+
+def normalize_unit(value: Any) -> str:
+    return str(value or "").strip().replace("μ", "u").replace("µ", "u").replace("·", "*").replace(" ", "").replace("^", "").lower()
+
+
+def finite_division(numerator: Decimal, denominator: Decimal) -> Decimal | None:
+    from fractions import Fraction
+    if denominator == 0:
+        return None
+    value = Fraction(numerator) / Fraction(denominator)
+    divisor = value.denominator
+    twos = fives = 0
+    while divisor % 2 == 0:
+        divisor //= 2
+        twos += 1
+    while divisor % 5 == 0:
+        divisor //= 5
+        fives += 1
+    if divisor != 1:
+        return None
+    scale = max(twos, fives)
+    coefficient = value.numerator * 2 ** (scale - twos) * 5 ** (scale - fives)
+    return Decimal((1 if coefficient < 0 else 0, tuple(int(item) for item in str(abs(coefficient))), -scale))
+
+
+def unit_factor(source: Any, target: Any) -> tuple[str, Decimal] | None:
+    mass = {"g": Decimal("1"), "kg": Decimal("1000"), "mg": Decimal("0.001"), "ug": Decimal("0.000001"), "ng": Decimal("0.000000001"), "pg": Decimal("0.000000000001")}
+    volume = {"l": Decimal("1"), "dl": Decimal("0.1"), "ml": Decimal("0.001"), "ul": Decimal("0.000001")}
+    amount = {"mol": Decimal("1"), "mmol": Decimal("0.001"), "umol": Decimal("0.000001"), "nmol": Decimal("0.000000001")}
+    registry: dict[str, tuple[str, Decimal]] = {}
+    for numerator, dimension in ((mass, "mass/volume"), (amount, "amount/volume")):
+        for left, left_factor in numerator.items():
+            for right, right_factor in volume.items():
+                for spelling in (f"{left}/{right}", f"{left}*{right}-1", f"{left}{right}-1"):
+                    registry[spelling] = (dimension, left_factor / right_factor)
+    source_info, target_info = registry.get(normalize_unit(source)), registry.get(normalize_unit(target))
+    if source_info and target_info and source_info[0] == target_info[0]:
+        return source_info[0], finite_division(source_info[1], target_info[1])
+    return None
 
 
 def types(schema: dict[str, Any]) -> list[str]:
@@ -193,6 +379,123 @@ def main() -> int:
 
     lineage_by_table = {item.get("table_id"): item.get("lineage", {}) for item in provenance.get("tables", [])}
 
+    # Independent source-cell oracle: never use raw/audit output as the source of truth.
+    readable_suffixes = (".csv", ".tsv", ".txt", ".json", ".jsonl")
+    source_table_cache: dict[str, tuple[list[str], dict[int, dict[str, Any]]]] = {}
+    xlsx_cache: dict[str, dict[str, tuple[list[str], dict[int, dict[str, Any]]]]] = {}
+    xlsx_unsupported: set[str] = set()
+    source_cells: dict[str, dict[str, Any]] = {}
+    source_locations: dict[str, dict[str, Any]] = {}
+    unsupported_record_ids: set[str] = set()
+    oracle_tables: list[str] = []
+    oracle_unsupported: list[str] = []
+    checked_xlsx_records = 0
+    for table in provenance.get("tables", []):
+        relative = str(table.get("path"))
+        path = args.input / relative
+        suffix = path.suffix.lower()
+        if suffix == ".xlsx":
+            try:
+                import openpyxl  # noqa: F401
+            except ImportError:
+                oracle_unsupported.append(f"{relative}: XLSX source oracle requires openpyxl")
+                xlsx_unsupported.add(relative)
+                continue
+        if not path.is_file() or hash_file(path) != table.get("sha256"):
+            errors.append(f"Independent source table hash/path differs from provenance: {relative}")
+            continue
+        if suffix == ".xlsx":
+            try:
+                xlsx_cache[relative] = read_xlsx_sheets(path)
+                if relative not in oracle_tables:
+                    oracle_tables.append(relative)
+            except Exception as exc:
+                errors.append(f"Independent XLSX source table cannot be read: {relative}: {exc}")
+        elif suffix in readable_suffixes:
+            try:
+                source_table_cache[relative] = read_source_rows(path, table)
+                if relative not in oracle_tables:
+                    oracle_tables.append(relative)
+            except Exception as exc:
+                errors.append(f"Independent source table cannot be read: {relative}: {exc}")
+        else:
+            oracle_unsupported.append(f"{relative}: no independent cell oracle for {suffix}")
+    for record in raw:
+        record_id = record.get("record_id")
+        source = record.get("source", {})
+        relative = str(source.get("path"))
+        suffix = Path(relative).suffix.lower()
+        if suffix == ".xlsx" and relative in xlsx_unsupported:
+            unsupported_record_ids.add(str(record_id))
+            continue
+        try:
+            row_number = int(source.get("source_row"))
+            sheet_name = None
+            if suffix == ".xlsx":
+                sheets = xlsx_cache[relative]
+                sheet_name = source.get("sheet")
+                if sheet_name is None and len(sheets) == 1:
+                    sheet_name = next(iter(sheets))
+                if sheet_name not in sheets:
+                    raise ValueError(f"sheet {sheet_name!r} absent from independent XLSX source")
+                headers, rows = sheets[sheet_name]
+            else:
+                headers, rows = source_table_cache[relative]
+            actual = rows[row_number]
+            original = record.get("original_record")
+            if set(original) != set(headers) or any(original.get(key) != actual.get(key) for key in headers):
+                errors.append(f"Raw source-cell mismatch at {record_id}: {relative} record {row_number}")
+            expected_locator = f"{relative}#record={row_number}"
+            if source.get("locator") != expected_locator:
+                errors.append(f"Raw source locator mismatch at {record_id}: {source.get('locator')} != {expected_locator}")
+            source_cells[str(record_id)] = actual
+            location = {"path": relative, "source_row": row_number, "locator": expected_locator}
+            if suffix == ".xlsx":
+                location["sheet"] = str(sheet_name)
+                checked_xlsx_records += 1
+            source_locations[str(record_id)] = location
+        except Exception as exc:
+            if suffix in (*readable_suffixes, ".xlsx"):
+                errors.append(f"Raw source cell cannot be independently resolved for {record_id}: {exc}")
+            else:
+                unsupported_record_ids.add(str(record_id))
+    check("source_oracle_rows", len(source_cells) + len(unsupported_record_ids) == len(raw),
+          "Not every raw record was bound to an independent source row or disclosed as unsupported")
+    for audit in audits:
+        if str(audit.get("record_id")) in unsupported_record_ids:
+            continue
+        actual = source_cells.get(str(audit.get("record_id")), {})
+        if audit.get("original_record") != actual:
+            errors.append(f"Audit original_record differs from independent source cells: {audit.get('record_id')}")
+    metrics["source_oracle"] = {"checked_tables": oracle_tables, "checked_raw_records": len(source_cells),
+                                "checked_xlsx_records": checked_xlsx_records,
+                                "unsupported_tables": oracle_unsupported, "unsupported_raw_records": len(unsupported_record_ids)}
+
+    pointer_cache: dict[str, Any] = {}
+
+    def resolve_rule_locator(locator: Any) -> Any:
+        file_name, separator, pointer = str(locator).partition("#")
+        path = Path(file_name)
+        if not path.is_absolute():
+            path = args.input / path
+        if not separator or path.suffix.lower() != ".json" or not path.is_file():
+            raise ValueError(f"Unsupported or absent JSON rule locator: {locator}")
+        key = str(path)
+        if key not in pointer_cache:
+            pointer_cache[key] = load_json(path)
+        return pointer_value(pointer_cache[key], pointer)
+
+    def located_field_rules(change: dict[str, Any]) -> list[dict[str, Any]]:
+        found = []
+        for locator in reversed(change.get("rule_locator", [])):
+            try:
+                value = resolve_rule_locator(locator)
+                if isinstance(value, dict):
+                    found.append(value)
+            except Exception as exc:
+                errors.append(f"Rule locator cannot be independently read for {change.get('change_id')}: {exc}")
+        return found
+
     def row_id(row: dict[str, Any]) -> Any:
         lineage = lineage_by_table.get(row.get("table_id"), {})
         column = lineage.get("internal_id_column")
@@ -224,7 +527,8 @@ def main() -> int:
                 errors.append(f"Source {source_column} was not preserved for {row_id(final_row)}")
     check("row_partition_count", len(raw) == len(cleaned) + len(excluded), "Input rows do not equal final plus excluded rows")
     metrics.update(input_rows=len(raw), final_rows=len(cleaned), excluded_rows=len(excluded))
-    for key, observed in metrics.items():
+    for key in ("input_rows", "final_rows", "excluded_rows"):
+        observed = metrics[key]
         check(f"quality:{key}", quality.get(key) == observed, f"Quality {key}={quality.get(key)!r}; independently recomputed {observed}")
 
     change_by_id = {item["change_id"]: item for item in changes}
@@ -236,7 +540,16 @@ def main() -> int:
     for change in changes:
         if change.get("action") == "near_duplicate_keep_separate" and audit_by_id.get(change["record_id"], {}).get("row_status") == "excluded":
             errors.append(f"Excluded record has retained near-duplicate action: {change['change_id']}")
-    pointer_cache: dict[str, Any] = {}
+        if str(change.get("record_id")) in unsupported_record_ids:
+            continue
+        actual_source = source_cells.get(str(change.get("record_id")))
+        if actual_source is None or change.get("field") not in actual_source:
+            errors.append(f"Change original field is absent from independent source: {change.get('change_id')}")
+        elif change.get("original_value") != actual_source.get(change.get("field")):
+            errors.append(f"Change original_value differs from independent source cell: {change.get('change_id')}")
+        expected_source = source_locations.get(str(change.get("record_id")), {})
+        if any(change.get("source", {}).get(key) != value for key, value in expected_source.items()):
+            errors.append(f"Change source locator differs from independent source row: {change.get('change_id')}")
     for change in changes:
         for locator in change.get("rule_locator", []):
             file_name, separator, pointer = str(locator).partition("#")
@@ -253,6 +566,57 @@ def main() -> int:
                     value = value[int(token)] if isinstance(value, list) else value[token]
             except (KeyError, IndexError, ValueError, TypeError):
                 errors.append(f"Rule JSON Pointer does not resolve: {locator}")
+    # Read actual rule documents and independently compare the executed primary key.
+    actual_primary_key: list[str] | None = None
+    def scan_primary_key(value: Any) -> None:
+        nonlocal actual_primary_key
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ("primary_key", "primaryKey") and isinstance(item, (str, list)):
+                    actual_primary_key = [str(part) for part in (item if isinstance(item, list) else [item])]
+                if key == "duplicates" and isinstance(item, dict):
+                    nested = item.get("keys", item.get("key"))
+                    if isinstance(nested, (str, list)):
+                        actual_primary_key = [str(part) for part in (nested if isinstance(nested, list) else [nested])]
+                scan_primary_key(item)
+        elif isinstance(value, list):
+            for item in value:
+                scan_primary_key(item)
+    json_rule_sources: list[str] = []
+    non_json_rule_sources: list[str] = []
+    absent_json_sources: list[str] = []
+    for source in provenance.get("rule_sources", []):
+        file_name = str(source.get("path", ""))
+        path = Path(file_name)
+        if not path.is_absolute():
+            path = args.input / path
+        if path.suffix.lower() != ".json":
+            non_json_rule_sources.append(file_name)
+            continue
+        if not path.is_file():
+            if path.is_absolute():
+                absent_json_sources.append(file_name)
+            else:
+                errors.append(f"Rule source file is absent: {file_name}")
+            continue
+        try:
+            if hash_file(path) != source.get("sha256"):
+                errors.append(f"Rule source hash differs from provenance: {file_name}")
+            scan_primary_key(load_json(path))
+            json_rule_sources.append(file_name)
+        except Exception as exc:
+            errors.append(f"Rule source cannot be independently read: {file_name}: {exc}")
+    metrics["rule_oracle"] = {"json_value_checked_sources": json_rule_sources,
+                              "non_json_value_unverified_sources": non_json_rule_sources,
+                              "absent_json_unverified_sources": absent_json_sources}
+    if actual_primary_key is not None:
+        for audit in audits:
+            declared = audit.get("primary_key")
+            if declared is not None and list(declared) != actual_primary_key:
+                errors.append(f"Audit primary key differs from actual rule {actual_primary_key}: {audit.get('record_id')}")
+        for group in duplicates:
+            if group.get("type") in ("exact_duplicate", "primary_key_conflict") and list(group.get("primary_key", {})) != actual_primary_key:
+                errors.append(f"Duplicate group primary key differs from actual rule {actual_primary_key}: {group.get('group_id')}")
     check("quality:change_records_all", quality.get("change_records_all") == len(changes), "Change-record count mismatch")
     retained_change_ids = {change_id for audit in audits if audit["record_id"] in retained_ids for change_id in audit.get("change_ids", [])}
     retained_changes = [item for item in changes if item["change_id"] in retained_change_ids]
@@ -316,6 +680,108 @@ def main() -> int:
             errors.append(f"Duplicate retained record is not in final table: {keep_id}")
 
     # Re-evaluate every retained unit formula with Decimal, not a self-reported count.
+    def conversion_candidates(rule: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = rule.get("conversions", [])
+        if isinstance(raw, dict):
+            candidates = [dict(value, conversion_id=key) if isinstance(value, dict) else {"conversion_id": key, "factor": value}
+                          for key, value in raw.items()]
+        else:
+            candidates = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+        if "factor" in rule or "conversion_factor" in rule:
+            candidates.append(rule)
+        return candidates
+
+    for change in conversions:
+        try:
+            source_unit, target_unit = change["source_unit"], change["target_unit"]
+            expected_factor = expected_offset = None
+            expected_direction = None
+            explicit_match = False
+            located_rules = located_field_rules(change)
+            for rule in located_rules:
+                for candidate in conversion_candidates(rule):
+                    from_unit = candidate.get("from_unit", candidate.get("source_unit"))
+                    to_unit = candidate.get("to_unit", candidate.get("target_unit"))
+                    direct = from_unit is not None and normalize_unit(from_unit) == normalize_unit(source_unit) and normalize_unit(to_unit) == normalize_unit(target_unit)
+                    reverse = from_unit is not None and normalize_unit(from_unit) == normalize_unit(target_unit) and normalize_unit(to_unit) == normalize_unit(source_unit)
+                    unspecified = from_unit is None and to_unit is None
+                    candidate_id = str(candidate.get("conversion_id", candidate.get("rule_id", "explicit_conversion")))
+                    if not (direct or reverse or unspecified):
+                        continue
+                    if candidate_id != change.get("rule") and change.get("rule") != "si_exact_ratio":
+                        continue
+                    expected_factor = Decimal(str(candidate.get("factor", candidate.get("conversion_factor"))))
+                    expected_offset = Decimal(str(candidate.get("offset", "0")))
+                    expected_direction = "reverse" if reverse else "forward"
+                    if reverse:
+                        expected_factor = finite_division(Decimal(1), expected_factor)
+                        if expected_factor is None:
+                            raise ValueError("reverse factor is not finitely representable")
+                        expected_offset = -exact_affine(expected_offset, expected_factor, Decimal(0))
+                    if candidate.get("dimension") is not None and candidate.get("dimension") != change.get("dimension"):
+                        errors.append(f"Unit dimension differs from located rule: {change['change_id']}")
+                    explicit_match = True
+                    break
+                if explicit_match:
+                    break
+            if not explicit_match:
+                standard = unit_factor(source_unit, target_unit)
+                if change.get("rule") == "same_unit" and normalize_unit(source_unit) == normalize_unit(target_unit):
+                    expected_factor, expected_offset, expected_direction = Decimal(1), Decimal(0), "identity"
+                elif change.get("rule") == "si_exact_ratio" and standard:
+                    expected_factor, expected_offset, expected_direction = standard[1], Decimal(0), "forward"
+                elif change.get("basis") == "explicit_rule_with_dimension_check":
+                    if not located_rules:
+                        metrics["unverified_explicit_unit_rules"] = metrics.get("unverified_explicit_unit_rules", 0) + 1
+                    else:
+                        raise ValueError("no located conversion with the executed rule ID, units and direction")
+            if expected_factor is not None and (Decimal(change["factor"]) != expected_factor or Decimal(change["offset"]) != expected_offset):
+                errors.append(f"Unit factor/offset differs from actual located rule: {change['change_id']}")
+            if expected_direction is not None and change.get("direction") != expected_direction:
+                errors.append(f"Unit direction differs from actual located rule: {change['change_id']}")
+        except Exception as exc:
+            errors.append(f"Located unit rule cannot be independently compared: {change.get('change_id')}: {exc}")
+
+    def qc_bound(rule: dict[str, Any], name: str) -> Any:
+        qc = rule.get("qc", {}) if isinstance(rule.get("qc"), dict) else {}
+        aliases = {"minimum": ("minimum", "min"), "maximum": ("maximum", "max"),
+                   "soft_minimum": ("soft_minimum", "soft_min"), "soft_maximum": ("soft_maximum", "soft_max")}
+        for key in aliases[name]:
+            if key in qc:
+                return qc[key]
+            if key in rule and name in ("minimum", "maximum"):
+                return rule[key]
+        valid_range = qc.get("valid_range")
+        if isinstance(valid_range, list) and len(valid_range) == 2 and name in ("minimum", "maximum"):
+            return valid_range[0 if name == "minimum" else 1]
+        return None
+
+    for change in [item for item in changes if isinstance(item.get("qc_flag"), dict)]:
+        flag = change["qc_flag"]
+        try:
+            bound = None
+            actual_action = None
+            located_rules = located_field_rules(change)
+            for rule in located_rules:
+                bound = qc_bound(rule, flag["bound"])
+                qc = rule.get("qc", {}) if isinstance(rule.get("qc"), dict) else {}
+                actual_action = "flag_keep" if flag["bound"].startswith("soft") else str(qc.get("action", qc.get("out_of_range_action", "flag_keep"))).lower()
+                if bound is not None:
+                    break
+            if bound is None:
+                metrics["unverified_qc_rules"] = metrics.get("unverified_qc_rules", 0) + 1
+                continue
+            if Decimal(str(flag["bound_value"])) != Decimal(str(bound)):
+                errors.append(f"QC bound differs from actual located rule: {change['change_id']}")
+            if flag.get("action") != actual_action:
+                errors.append(f"QC action differs from actual located rule: {change['change_id']}")
+            value, limit = Decimal(str(flag["value"])), Decimal(str(bound))
+            violation = value < limit if flag["bound"] in ("minimum", "soft_minimum") else value > limit
+            if not violation:
+                errors.append(f"QC flag is not justified by actual located bound: {change['change_id']}")
+        except Exception as exc:
+            errors.append(f"QC rule cannot be independently compared: {change.get('change_id')}: {exc}")
+
     for change in conversions:
         try:
             original = Decimal(str(change["original_value"]).strip())
@@ -339,18 +805,16 @@ def main() -> int:
             errors.append(f"Unit conversion cannot be independently recomputed: {change.get('change_id')}: {exc}")
 
     contract = case.get("output_contract", {})
-    if isinstance(contract, dict) and contract:
-        properties = contract.get("properties")
-        if not isinstance(properties, dict):
-            properties = {key: value for key, value in contract.items() if key not in ("$schema", "type", "required", "additionalProperties", "title", "description")}
-    else:
-        properties = {name: {} for name in ("case_id", "status", "cleaned_records", "quality_report", "sources", "uncertainty", "change_records", "artifacts")}
-    if "case_id" not in properties:
+    properties, required, closed, case_id_declared = normalized_contract(contract)
+    if not properties:
+        names = ("case_id", "status", "cleaned_records", "quality_report", "sources", "uncertainty", "change_records", "artifacts")
+        properties = {name: {} for name in names}
+        required = list(names)
+        case_id_declared = True
+    if not case_id_declared:
         properties = {"case_id": {}, **properties}
-    closed_without_case_id = isinstance(contract, dict) and contract.get("additionalProperties") is False and "case_id" not in contract.get("properties", {}) and "case_id" not in {key for key in contract if key not in ("$schema", "type", "required", "additionalProperties", "title", "description")}
-    required = contract.get("required", list(properties)) if isinstance(contract, dict) else list(properties)
-    if not isinstance(required, list):
-        required = list(properties)
+        required = ["case_id", *[key for key in required if key != "case_id"]]
+    closed_without_case_id = closed and not case_id_declared
     check("contract_exact_projection", set(result) == set(properties), f"Result keys {sorted(set(result) - set(properties))} are extra or {sorted(set(properties) - set(result))} are missing")
     check("case_id_exact", result.get("case_id") == case.get("case_id", case.get("id")), "result case_id differs from case.json")
     for key, schema_value in properties.items():
@@ -369,6 +833,61 @@ def main() -> int:
         for key in required:
             if result.get(key) is None:
                 errors.append(f"Success claimed with required null field: {key}")
+
+    core_fields = {"case_id", "status", "sources", "uncertainty", "change_records", "cleaned_records",
+                   "cleaned_data", "records", "rows", "quality_report", "artifacts", "excluded_records",
+                   "duplicate_groups", "rules", "rule_table"}
+    try:
+        evidence = load_json(args.output / "analysis_evidence.json") if (args.output / "analysis_evidence.json").is_file() else {}
+    except Exception as exc:
+        evidence = {}
+        errors.append(f"Numeric evidence file is unreadable: {exc}")
+    def independent_output_path(name: Any) -> Path:
+        path = Path(str(name))
+        resolved = path.resolve() if path.is_absolute() else (args.output / path).resolve()
+        root = args.output.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ValueError("evidence path escapes output")
+        return resolved
+    for key, value in result.items():
+        if key in core_fields or value is None:
+            continue
+        paths = numeric_paths(value)
+        if not paths:
+            continue
+        raw_binding = evidence.get(key, {}) if isinstance(evidence, dict) else {}
+        if not raw_binding:
+            bindings = []
+        elif isinstance(raw_binding, dict) and isinstance(raw_binding.get("bindings"), list):
+            bindings = raw_binding["bindings"]
+        elif isinstance(raw_binding, dict):
+            bindings = [raw_binding]
+        elif isinstance(raw_binding, list):
+            bindings = raw_binding
+        else:
+            bindings = []
+        for value_path in paths:
+            matches = [item for item in bindings if isinstance(item, dict) and str(item.get("value_path", "")) == value_path]
+            if len(matches) != 1:
+                errors.append(f"Isolated numeric result lacks one recomputation binding: {key}{value_path}")
+                continue
+            try:
+                binding = matches[0]
+                recompute = str(binding["recompute_path"])
+                file_name, separator, pointer = recompute.partition("#")
+                if not separator or Path(file_name).name in ("result.json", "analysis_evidence.json"):
+                    raise ValueError("recompute_path must target independent JSON plus a pointer")
+                source_path = independent_output_path(file_name)
+                code_path = independent_output_path(binding["code_path"])
+                if code_path.suffix.lower() not in (".py", ".sql") or not code_path.is_file() or code_path.stat().st_size == 0:
+                    raise ValueError("missing nonempty .py/.sql recomputation code")
+                observed = pointer_value(load_json(source_path), pointer)
+                expected = pointer_value(value, value_path)
+                if not isinstance(observed, (int, Decimal)) or isinstance(observed, bool) or Decimal(observed) != Decimal(expected):
+                    raise ValueError(f"recomputed {observed!r} != result {expected!r}")
+            except Exception as exc:
+                errors.append(f"Numeric result evidence is not independently reproducible: {key}{value_path}: {exc}")
+
     for field_name in ("records", "cleaned_records", "cleaned_data", "rows"):
         if field_name not in properties:
             continue
@@ -419,7 +938,8 @@ def main() -> int:
     metrics.update(missing_cells_retained=len(retained_missing), unit_conversions_retained=len(conversions),
                    qc_flags_retained=qc_count, duplicate_groups=group_counts, unresolved_reviews=len(review))
     report = {"valid": not errors, "errors": list(dict.fromkeys(errors)), "checks": checks, "metrics": metrics,
-              "method": "Independent reread of input hashes, final CSV, raw/audit/change JSONL, missingness CSV and duplicate groups"}
+              "method": "Independent reread of actual CSV/JSON source cells and JSON rule locators, final CSV/JSONL, exact unit/QC/primary-key rules, contracts and numeric recomputation paths",
+              "coverage_limit": "Cell oracle covers CSV/TSV/TXT/JSON/JSONL and XLSX cells when openpyxl is available; XLSX comparison uses the same disclosed normalization (temporal ISO strings, shortest-round-trip Decimal from openpyxl IEEE doubles). Non-JSON rule documents (CSV/YAML/XLSX rules) are not value-verified, and unverified_* metrics disclose rule values that could not be located. Numeric evidence code is checked for presence/path/value but is not executed by the verifier"}
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"valid": report["valid"], "error_count": len(report["errors"]), "metrics": metrics}, ensure_ascii=False))
     return 0 if not errors else 1

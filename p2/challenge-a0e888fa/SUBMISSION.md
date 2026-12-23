@@ -21,8 +21,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$S/scripts/verify_outputs.py" --input /input 
 - 主键精确重复、冲突、近似候选及批次/时间受保护语义，保留顺序确定且可复现；
 - 十进制精确数值、科学计数法、量纲/方向/公式齐全的单位换算，显式日期格式且不自行添加时区；
 - 软离群只标记保留，硬 QC 的判无效或排除仅按明确规则执行；
-- 动态 `output_contract` 精确投影、递归 required/type/additionalProperties、闭合字段检查、诚实 partial/failed、输入指纹和核心产物哈希；Schema `default`/`const` 不替代真实计算；
-- 独立校验器从最终文件重算行数、缺失分子/分母、类别、重复组和转换，并将四种记录别名逐字段比较到同一 CSV。
+- 有界规则预检和单一 `next_action`，未绑定引用明确失败；Markdown 自动生成带原始行号的转录骨架；预检文件在提前异常路径也会写出，`next_action` 按实际 JSON/Markdown 来源给出对应动作；
+- XLSX 表格经 openpyxl 读取（数字单元格按最短往返十进制文本转 Decimal 并记录 warning，时间对象按 ISO 序列化并记录 warning）；独立校验器在 openpyxl 可用时按 sheet 与源行独立回读 XLSX 源单元格；
+- `properties`、直接字典、`fields` 和列表四种 `output_contract` 的精确投影、递归 required/type/additionalProperties、闭合字段检查、原始 case ID、诚实 partial/failed、输入指纹和核心产物哈希；Schema `default`/`const` 不替代真实计算，孤立非核心数值必须补实际复算代码与 JSON 指针；
+- 独立校验器直接回读 CSV/TSV/TXT/JSON/JSONL 源单元格及 openpyxl 可用的 XLSX 源单元格和真实 JSON 规则 locator，核对 raw/change 原值、单位因子、QC 限值和主键，并从最终文件重算行数、缺失分子/分母、类别、重复组和转换，将四种记录别名逐字段比较到同一 CSV；未覆盖的 XLSX（缺 openpyxl）与非 JSON 规则来源在 `source_oracle`/`rule_oracle` 中明确披露。
 
 `SKILL.md` 给出触发条件和完整操作顺序；`references/rules.md` 定义规则接口；`references/outputs.md` 定义输出、失败与核验语义；`examples/minimal/` 是明确标注的合成最小示例，不是正式案例或答案。
 
@@ -31,9 +33,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$S/scripts/verify_outputs.py" --input /input 
 本地验证均使用合成输入，不是平台成绩：
 
 - 反向测试在朴素基线上实际击中 6 类缺陷：静默插补、跨批次误合并、合法极值删除、单位方向错误、陈旧计数和闭合合同额外字段。
-- 功能/异常/回归套件最终通过 27 个场景、102 项断言，覆盖完整正常端到端、空表、整列缺失、编码与分隔符、等价及反向单位、长精度、真实/伪重复、主键冲突、硬 QC、损坏文件、缺字典、闭合动态合同、篡改及陈旧 success 防线，并包含干净目录复制安装后的端到端复跑。
-- 针对提交窗口七项阻断及联合语义新增的 24 个专项场景、90 项检查全部通过；修复前同一套核心探针实际失败 14 个场景，另有两项边界反例分别在严格空列键和默认合同 null 修复前实际失败。覆盖 default/const 不补值、嵌套合同、四种别名 999 篡改、显式 null/真零、长精度 JSON 数字、源 ID 冲突及重复运行。
-- 两位独立只读子 Agent 此前形成的 16 个针对性探针全部通过；本轮另一独立只读复核直接重读七项真实产物、重算 17 个单位转换并检查脚本/核心文件哈希，未发现阻断级回归。该复核也促成空 CSV 单元格缺键和默认合同 null 两项补充修复。
-- 同一未见于示例的合成输入配对中，无 Skill 与 Skill 两臂均为 success、11→10 行，错值、插补、缺失语义错判、合同漏字段和报告不一致均为 0；Skill 臂的独立校验为 valid，基线未提供独立校验。该次配对显示的是复核与标准产物增益，不声称数值正确性优势或平台得分。基线子 Agent 曾被宿主取消，主 Agent 随后执行了其未修改的自建脚本；不作公平耗时比较。
+- 旧功能/异常回归 27 个场景、102 项断言和旧独立审查 16 个探针全部通过。旧专项 24 个场景中 20 个通过；其余 4 个正是旧版允许孤立数值 override 成功的断言，现按新增科学门禁拒绝。数值精度本身未回退，新增的带复算证据标量、嵌套数值及高精度正例均通过。
+- 新留出验证 20 个场景、76 项检查全部通过，覆盖嵌套/重命名规则、`rules` 包装、Markdown workorder、四种合同、孤立数值拒绝、源行偏移、列交换、CSV/JSON 原值，以及因子、QC、主键和复算值篡改。
+- R3 新增 8 个场景、40 项检查全部通过：XLSX 十进制单元格清洗与独立源 oracle 计数、多 sheet XLSX 绑定、刷新哈希后 XLSX 源单元格篡改拒绝、缺 openpyxl 时 XLSX 覆盖限制披露、JSON 未绑定规则与 Markdown 的 `next_action` 区分、提前异常仍写出 failed 预检与单一动作、CSV 规则来源列入未核验披露。
+- R2 阶段曾完成同一未见 Markdown/`fields` 合同案例的三臂 fresh-context SciMaster 对照：无 Skill、冻结旧版、R2 的独立科学错误均为 0；完成状态分别为 success、partial、success，模型请求 30/44/31，墙钟 170.511/218.334/106.339 秒。该历史结果属于 R2 脚本，R3 未重新运行 fresh-model 冷启动，不把其冒充 R3 新证据；它也不是官方 DeepSeek Harness 或平台得分。
 
 平台正式三案例、隐藏白板、`environment/resources.yaml` 和实际平台得分在开发环境中不可得，因此不声称已覆盖所有未公开材料或取得特定分数。

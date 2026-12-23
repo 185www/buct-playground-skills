@@ -10,7 +10,7 @@
 4. `/app/work/agent_rules.json` 只补充原本不可机器读取的规则，不覆盖已有不同条款。必须有 `source_locator`；冲突写入 `review_required.json` 并阻止 success。
 5. 不读取或等待 `quality-gold.md`，不依据文件名推断科学答案。
 
-JSON、JSONL、CSV、TSV、XLSX 可作为数据表。字典/workorder 可为 JSON、YAML、CSV、TSV 或 XLSX；Markdown 等说明由 Agent 转录为 `agent_rules.json`。YAML 需要 PyYAML，XLSX 需要 openpyxl；其余路径仅使用 Python 标准库。
+JSON、JSONL、CSV、TSV、XLSX 可作为数据表。字典/workorder 可为 JSON、YAML、CSV、TSV 或 XLSX；Markdown 等说明由 Agent 按 `run` 生成的 `agent_rules.skeleton.json` 转录为 `agent_rules.json`。YAML 需要 PyYAML，XLSX 需要 openpyxl；其余路径仅使用 Python 标准库。机器规则可用 `rules`、`data_dictionary`、`dictionary`、`cleaning_workorder`、`workorder` 嵌套包装；`fields`、`columns`、`metrics` 的字典或列表形式都会合并规范化。`rule_ref`/`$ref` 引用必须绑定到实际字段或 `rule_definitions`，否则 `rule_preflight.json` 明确为 failed，不能标 success。
 
 ## 2. 表与字段
 
@@ -70,7 +70,7 @@ JSON、JSONL、CSV、TSV、XLSX 可作为数据表。字典/workorder 可为 JSO
 
 数值以十进制解析，禁止 NaN/Infinity。JSON 规则、JSON 数据表和 `result_overrides.json` 的小数直接解析为 Decimal；YAML 浮点标签也从原始标量构造 Decimal，禁止先形成二进制 float。JSON 数字输出仍为数字而非加引号字符串，序列化遇到未转换的二进制 float 会明确失败。换算执行 `(source_value * factor) + offset`，记录原始数值文本、源/目标单位、量纲、方向、因子、偏移和公式。算术使用足够精度的精确十进制路径；反向换算只在倒数及偏移可有限精确表示时执行。mg/L、μg/mL、µg/mL 等等价单位先规范微符号，再核对质量/体积量纲和精确比例。已知 SI 关系与显式因子不一致时拒绝换算。ppm 等依赖密度或物种的定义不做自动换算。声明 `target_unit` 而源单位缺失时保留原值并转 partial。
 
-日期必须声明 `input_formats` 和 `output_format`；`ISO8601` 可显式使用。不猜测 `01/02/03`，不自行添加或转换时区，不自行规定有效位。XLSX 原生时间对象先记录为带单元格位置的 ISO 序列化 warning，再按字段规则处理。
+日期必须声明 `input_formats` 和 `output_format`；`ISO8601` 可显式使用。不猜测 `01/02/03`，不自行添加或转换时区，不自行规定有效位。XLSX 原生时间对象先记录为带单元格位置的 ISO 序列化 warning，再按字段规则处理。XLSX 数字单元格由 openpyxl 暴露为 IEEE double；读取器在进入 Decimal 前转成最短往返十进制文本，并在 warning 中记录转换单元格数，避免 Python 二进制 float 进入算术或 JSON 序列化。独立 verifier 在 openpyxl 可用时按相同规范化回读 XLSX 源单元格。
 
 ## 5. QC 与异常
 
@@ -143,4 +143,20 @@ JSON、JSONL、CSV、TSV、XLSX 可作为数据表。字典/workorder 可为 JSO
 }
 ```
 
-任务特有的统计、描述或可视化字段若出现在实际 `output_contract`，由 Agent 根据当前材料计算，并将结果写入 `/app/work/result_overrides.json`。`default` 和 `const` 不会自动生成分析结果；只有真实确定值或当前案例的显式 override 可以填值。override 会递归检查嵌套 required、类型和 additionalProperties，错误值可保留用于诊断但不能 success。不得覆盖 `case_id`、status、sources、uncertainty、change records、清洗记录或质量报告等确定字段；不得增加合同外字段。数值分析代码和来源说明应保存到 `/app/output`。本 Skill 不把聚合表描述包装成总体推断或假设检验。
+任务特有的统计、描述或可视化字段若出现在实际 `output_contract`，由 Agent 根据当前材料计算，并将结果写入 `/app/work/result_overrides.json`。合同支持 `properties`、直接字段字典、`fields` 字典/列表包装以及顶层字段列表；列表项用 `name`（或 `field`/`key`）、`schema`、`required` 表达。投影始终保持闭合键集、required、嵌套 required/type/additionalProperties 和原始 `case_id`。
+
+`default` 和 `const` 不会自动生成分析结果；只有真实确定值或当前案例的显式 override 可以填值。不得覆盖 `case_id`、status、sources、uncertainty、change records、清洗记录或质量报告等确定字段；不得增加合同外字段。本 Skill 不把聚合表描述包装成总体推断或假设检验。
+
+非数值 override 可直接写字段映射。**所有非核心数值（包括对象/数组内嵌套数值）必须使用 `values` + `evidence` 包装，孤立字面数值会被拒绝。** `recompute_path` 指向 `/app/output` 内独立 JSON 文件及 JSON Pointer；`code_path` 指向同目录非空 `.py` 或 `.sql` 实际复算代码。二者不能指向 `result.json` 或证据文件自身。标量省略 `value_path`；嵌套数值用 `bindings` 和相对该字段的 JSON Pointer：
+
+```json
+{
+  "values": {"source_row_count": 11, "summary": {"value": 1.25}},
+  "evidence": {
+    "source_row_count": {"recompute_path": "analysis.json#/count", "code_path": "analysis.py"},
+    "summary": {"bindings": [{"value_path": "/value", "recompute_path": "analysis.json#/summary_value", "code_path": "analysis.py"}]}
+  }
+}
+```
+
+清洗器和 verifier 都检查代码文件存在并重新读取独立 JSON 指针、比较精确数值；缺代码、自指或指针值不一致均不能 success。为避免执行任意代理代码，verifier 不重新运行该代码，代码语义仍须由 Agent 实际执行并保留运行依据；这项限制不构成任意分析正确性的证明。数值分析代码和来源说明应保存到 `/app/output`。

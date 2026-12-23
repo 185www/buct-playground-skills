@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -162,6 +163,7 @@ def read_xlsx(path: Path) -> list[dict[str, Any]]:
                 headers = _check_headers(values[0])
                 rows = []
                 warnings = []
+                decimalized_float_cells = 0
                 for row_index, row in enumerate(values[1:], start=2):
                     padded = row[:len(headers)] + [None] * max(0, len(headers) - len(row))
                     if len(padded) != len(headers):
@@ -171,7 +173,19 @@ def read_xlsx(path: Path) -> list[dict[str, Any]]:
                             padded[column_index - 1] = value.isoformat()
                             warnings.append({"warning": "xlsx_temporal_serialized_iso8601", "sheet": sheet.title,
                                              "row": row_index, "column": column_index, "original_type": type(value).__name__})
+                        elif isinstance(value, float):
+                            if not math.isfinite(value):
+                                raise TableReadError(f"Sheet {sheet.title}: non-finite numeric cell at row {row_index}, column {column_index}")
+                            # openpyxl exposes XLSX numbers as IEEE doubles. Use shortest
+                            # round-trip decimal text so no Python binary float reaches Decimal
+                            # arithmetic or JSON serialization; record the conversion in warnings.
+                            padded[column_index - 1] = Decimal(str(value))
+                            decimalized_float_cells += 1
                     rows.append(dict(zip(headers, padded)))
+                if decimalized_float_cells:
+                    warnings.append({"warning": "xlsx_numeric_float_cells_decimalized", "sheet": sheet.title,
+                                     "cell_count": decimalized_float_cells,
+                                     "note": "XLSX stores IEEE doubles; shortest round-trip decimal text is used before Decimal parsing"})
             if not values:
                 warnings = []
             tables.append({"sheet": sheet.title, "headers": headers, "rows": rows,
