@@ -52,7 +52,9 @@ python3 "$S/scripts/ppt_workflow.py" discover \
 }
 ```
 
-`layout` 可以是实际模板中的唯一布局名或从 0 开始的索引。生成器要求模板含真实 master/layout/theme/placeholders 且不含既有页面；若已有页面，应走 `import-baseline`。它校验确切页数、总时长、源文件 hash、每页证据和备注。各页 `time_seconds` 之和必须等于 `total_seconds`，并始终标为规划估算。
+`layout` 可以是实际模板中的唯一布局名或从 0 开始的索引。生成器要求模板含真实 master/layout/theme/placeholders 且不含既有页面；若已有页面，应走 `import-baseline`。它校验确切页数、总时长、源文件 hash、每页证据和备注。各页 `time_seconds` 之和必须等于 `total_seconds`，并始终标为规划估算。正文、chart、图片、表格、footer 和页码优先使用实际 slide size 与 placeholder 类型/几何：BODY/SUBTITLE 槽位优先承载正文，OBJECT/PICTURE 槽位承载视觉对象；双槽位分别占用；单槽位或只有图片槽位而无正文槽位时在自身边界内划分；没有任何内容槽位才按页面比例回退。
+
+PDF 证据 locator 必须含且仅含一个 `PDF p. N`；`PDF p. 3-4`、`PDF p. 3/4` 等范围或列表会被拒绝。生成器回读该页并规范化 Unicode、连字符与空白后核对引文；分号式表格转录必须逐行匹配独立提取的单元格，错页或拼接的无源句子会被拒绝。
 
 ### 原生图表
 
@@ -70,7 +72,7 @@ python3 "$S/scripts/ppt_workflow.py" discover \
 }
 ```
 
-数值必须是有限数值，不能是字符串、占位曲线或凭印象补值。最终证据文件保留 source hash、定位、原引文、categories 和逐系列数值。保存生成规格和脚本即保留重绘依据。
+数值必须是有限数值，不能是字符串、占位曲线或凭印象补值。`data_source_id` 必须同时出现在该页 `evidence` 中（否则生成器直接拒绝，不留下半成品版本）。`data_locator` 的 PDF 页必须能独立提取出表格；每个 category 必须唯一匹配源行，每个 series 名必须唯一匹配源列，逐值核对均值单元格，同页错行、组别交换或 series 互换均拒绝。最终证据文件保留 source hash、定位、原引文、categories、逐系列数值以及实际源行列绑定。保存生成规格和脚本即保留重绘依据。
 
 ### 原图与原生表格
 
@@ -189,7 +191,7 @@ python3 "$S/scripts/ppt_workflow.py" render \
 python3 "$S/scripts/ppt_workflow.py" audit --version v004 --work /app/work
 ```
 
-回退目标必须已验收；恢复生成新的不可变版本，重算 diff 并重新渲染，不能仅修改 change log。修正后 patch 应基于恢复 head。
+回退目标必须已验收；恢复生成新的不可变版本、重算 diff，随后必须另执行 `render`/`audit`/`review` 重新验收，不能仅修改 change log。修正后 patch 应基于恢复 head。
 
 最终 head 必须已验收，且 PDF/PNG 的 deck hash 必须一致：
 
@@ -199,7 +201,7 @@ python3 "$S/scripts/ppt_workflow.py" finalize \
   --work /app/work --output /app/output
 ```
 
-`result-payload.json` 的顶层键必须与 `work/result-contract.json` 的 `result_keys` 完全一致。最终输出只保留一套 `presentation.pptx`、`presentation.pdf`、`slides/`、`evidence/`、`notes/`、`diff/`、版本/渲染/时间记录和 `result.json`；不会留下平行的 working final。
+`result-payload.json` 的顶层键必须与 `work/result-contract.json` 的 `result_keys` 完全一致。省略 `--result-payload` 时，仅接受 `/app/output/result.json` 已存在且键仍与合同完全一致。最终输出只保留一套 `presentation.pptx`、`presentation.pdf`、`slides/`、`evidence/`、`notes/`、`diff/`、版本/渲染/时间记录和 `result.json`；不会留下平行的 working final。`finalize` 后输出目录关闭，`apply`、`rollback`、`review` 会被拒绝；继续迭代须使用新的 work 目录。
 
 ## 7. 明确边界
 
@@ -207,3 +209,4 @@ python3 "$S/scripts/ppt_workflow.py" finalize \
 - starting deck 缺少可写 notes body、需要新增/删除页、修改原生图表数值、替换共享媒体或重建 SmartArt/公式：当前定向编辑器不强行执行；保留可用产物并在合同允许字段中报告 `partial`/不确定性。
 - 无 LibreOffice/Poppler 时保留 PPTX 和证据，但不声称 PDF/PNG 或目标软件验证通过。
 - 技术检查不证明科学内容；无法查看最终 PNG 或无法回查证据时不得标记 accepted/complete。
+- `finalize` 后 `state.final` 已固定，输出目录视为只读交付；任何新的修改都应在新 work 目录重新走合同与版本链。

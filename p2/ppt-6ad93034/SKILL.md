@@ -1,144 +1,140 @@
 ---
 name: evidence-led-academic-ppt
 description: >-
-  将论文或科研材料组织为可编辑、可渲染、逐页可追溯的学术 PPT，或在已有 PPTX 上执行压缩、扩写、换听众/语言、图表标题与多轮回退等定向编辑。适用于存在真实 master/layout 模板，以及 edit/adapt 任务提供 starting deck 的场景；必须遵守冻结的听众、总时长和确切页数。不用于单纯论文精读、文献综述、无演示文件的学术写作、凭空科研绘图或整页截图替代编辑。
+  将论文或科研材料组织为可编辑、可渲染、逐页可追溯的学术 PPT，或在已有 PPTX 上执行压缩、扩写、换听众/语言、图表标题与多轮回退等定向编辑。用于输入含真实 master/layout 模板并冻结听众、语言、总时长、确切页数的 generate 任务，或提供 starting deck 的 edit/adapt 任务。不用于单纯论文精读、文献综述、无演示文件的学术写作、凭空科研绘图、整页截图或整册重建替代局部编辑、无真实模板的普通幻灯片美化。
 ---
 
 # 证据守恒的学术 PPT 生成与定向编辑
 
-## 核心判断
+把科研材料做成可讲、可编辑、可导出、每页能回到原文的演示稿；编辑任务只做对象级修改，不重建整册。
 
-先判断任务路线，再写页面：
+## 先看这里：硬约束
 
-- **generate**：没有 starting deck，且任务要求从材料和真实模板新建。使用实际 master/layout/placeholder、主题字体和色板。
-- **edit/adapt**：题面或输入提供 starting deck。原稿是事实与版式基线；只能在副本上做对象级 OOXML patch，不得重新生成整册、用整页截图替代页面或覆盖母版。
-- 同时存在时，以 starting deck 为准。模板不是重建既有稿的许可。
+1. **先保存 partial**：任何耗时工作前，`discover` 必须已原子写出 `result.json`，且只含原 `output_contract` 键。
+2. **合同冻结**：听众、语言、总时长、确切页数、页序与目标软件/版本来自实际 case/task，不得猜测、改写或擅自加页；只做明确授权的重排。
+3. **证据逐页绑定**：每页主张、图表、备注与新增事实都回到实际 source SHA-256、精确 locator 和最短充分原文；PDF 只允许单页 `PDF p. N`，不得推断、补造或按印象取整。
+4. **两条路线不混用**：有 starting deck 就走 `import-baseline` 与对象级 patch，不重新生成整册、不用整页截图、不改母版/布局/主题/非目标部件。
+5. **交付前真实闭合**：每个版本必须真实渲染并逐页查看；最终 PDF/PNG 必须属于所交付 PPTX；`finalize` 后输出目录关闭，不再修改。
 
-优先级依次是：指令正确执行与证据守恒；非目标页和母版/备注/特殊 Office 部件守恒；可比较、可恢复且唯一的最终版本；真实渲染和逐页语义核验；最后才是速度与视觉装饰。
-
-## 立即执行：发现合同并保存可用 partial
-
-设置 `$S` 为当前 Skill 目录（评测通常为 `/skills/weekly-skill`），先读 `/input/case.json`、`/input/task.md`、材料清单和实际模板/起始稿，再运行：
+设置 `$S` 为当前 Skill 目录（评测通常为 `/skills/weekly-skill`）。最短路径是立即写出可用 partial：
 
 ```bash
+export S=/skills/weekly-skill
 python3 "$S/scripts/ppt_workflow.py" discover \
   --input /input --work /app/work --output /app/output
 ```
 
-该命令立即原子写出 `/app/output/result.json`：准确 `case_id`、原 `output_contract` 全部字段及合同允许的 `partial`。已有 `sources`/`uncertainty` 字段同步填入。之后原子更新；不得只把 partial 留在 work，也不得在闭合时增加合同外键。补充证据、diff 和版本记录使用独立文件。
+通过条件：`/app/output/result.json` 已出现，`status` 为合同允许的 `partial`，`work/discovery.json` 列出输入 hash 与约束候选。失败时先修 `/input/case.json` 或输入路径，不要手写结果绕过合同。
 
-从题面和 case 明确记录：任务路线、听众、语言、总时长、确切页数、模板、starting deck、目标软件/版本、完整来源及不确定性规则。脚本在 `discovery.json` 中给出原始字段路径；它标出的候选不代替 Agent 回读。冲突或缺失不得猜测，通用“任选一个方向”不能覆盖具体冻结任务。
+优先级：指令正确与证据守恒 > 非目标对象/母版/备注守恒 > 可恢复且唯一的版本 > 真实渲染与逐页语义核验 > 速度与装饰。命令与完整字段见 `references/interface.md`，最小示意见 `examples/minimal.md`。
 
-## 先形成可用成稿，再做小步增强
+## 工作流
 
-运行预算为 64 请求、900 秒和有限响应上下文。按以下价值顺序工作：
+1. **发现合同并保存 partial**
+   - 命令：上面的 `discover`。
+   - 读：`/input/case.json`、`/input/task.md`、材料清单、`work/discovery.json`；记录路线、听众、语言、总时长、确切页数、模板/起始稿、目标软件/版本、完整来源与不确定性规则。
+   - 通过：候选约束与题面一致，`case_id` 与原合同键准确；冲突或缺失由 Agent 回读题面。
+   - 失败：冲突/缺失不得猜测；保留 partial，在合同允许字段写明不确定性。
 
-1. 发现合同并保存 partial。
-2. 阅读实际论文/数据，确定研究问题、方法、主要结果和限制，登记源文件 SHA-256。
-3. 为每页写一个证据约束下的主张、语义锚点、来源定位、最短充分引文、备注和规划秒数；生成或导入可用 baseline。
-4. 同步写出 working PPTX，再渲染、审查、验收。
-5. 每个明确编辑指令只做一个可恢复 patch；先交付可用版本，再做有依据的小步修订。
+2. **选择路线并读取真实材料**
+   - 无 starting deck 且要求从真实模板新建 → generate；输入提供 starting deck → edit/adapt；两者同时存在以 starting deck 为准。
+   - 读实际 PDF/图/数据/模板，登记源文件 SHA-256；检查模板确有 master/layout/theme/placeholders，或起始稿 inventory 含稳定 `slide_id`、对象 ID/名称和 hash。
+   - 失败：模板是空白默认页、起始稿被改动、材料缺失或位图无法取数时，保留 partial 并说明，不造替代材料。
 
-不要在最后才生成 PPTX，不要展开整篇论文或重复制作大型中间清单。脚本命令与完整字段见 `references/interface.md`；最小示意见 `examples/minimal.md`。
+3. **生成或导入 baseline**
+   - generate：按 `references/interface.md` 写源绑定 `deck-spec.json`，再 `generate --spec ...`。
+   - edit/adapt：按实际 inventory 写 `edit-spec.json`，再 `import-baseline --deck ... --spec ...`；只复制字节，不重建。
+   - 读：`versions/v001/{inventory.json,evidence/,notes/}`（generate 另有 `layout-geometry.json`）与 `work/sources.json`。
+   - 通过：确切页数/时长/证据/备注校验通过，版本不可变且带代码 hash。
+   - 失败：脚本以非零退出码中止；保留已有 partial，不创建半成品版本。
+
+4. **渲染、技术审计与差异**
+   - 命令：`render --version v001` → `audit --version v001`；编辑路线再跑 `scripts/render_diff.py --before ... --after ...`。
+   - 读：`render-manifest.json`、`audit.json`、`diff.json`、实际 PDF/PNG、字体清单。
+   - 通过：页数与 PNG 一致、deck/render hash 一致、无缺失字体与越界/拉伸；目标软件兼容为 `verified`，否则标 `unverified` 并保留真实渲染。
+   - 失败：无 LibreOffice/Poppler 时保留 PPTX 与证据，不伪造预览；audit 失败先看 `errors` 修复再重跑。
+
+5. **逐页视觉与证据验收**
+   - 实际查看全部页面 PNG，回查 PDF/表格/原图与 notes，写 `review.json`；`review --version ... --review ...`。
+   - 通过：`page_reviews` 恰好覆盖每个实际 `slide_id` 各一次且全部 `pass`，`all_pages_viewed` 与 `evidence_checked` 为真。
+   - 失败：发现问题用 `review --reject` 保留候选与原因；修正后从已验收 head 重新开始。技术通过不等于科学正确。
+
+6. **定向 patch（仅 edit/adapt）**
+   - 每个明确指令一个 patch：`base_version` 必须是当前已验收 head，给出全 deck hash、目标 slide hash、精确 `old_text`、`effects`/`authorization` 与完整 `evidence_map`；再 `apply --patch ...`。
+   - 读：`versions/vNNN/{patch.json,diff.json,change-record.json,evidence/}`。
+   - 通过：仅声明目标部件变化，非目标 slide/master/layout/theme/chart/SmartArt/embedding/media 保持；版本链新增不可变候选。
+   - 失败：hash/old_text/对象/证据/授权不符即退出，不寻找相似对象；不能执行的需求保留 partial/限制。
+
+7. **回退与恢复**
+   - 命令：`rollback --to vNNN --reason "..."`；随后对恢复版本重新 `render`、`audit`、查看与 `review`。
+   - 通过：目标必须已验收；恢复版本字节等于目标 hash，重新计算 diff，随后重新验收。
+   - 失败：目标未验收或已是 head 时拒绝；不能用 change log 冒充可恢复性。
+
+8. **最终闭合**
+   - 命令：`finalize --version vNNN --result-payload /app/work/result-payload.json`；`result-payload.json` 顶层键必须恰好等于原合同键。
+   - 读：`/app/output/{presentation.pptx,presentation.pdf,slides/,evidence/,notes/,diff/,version-record.json,render-report.json,final-version.json,result.json}`。
+   - 通过：唯一已验收 head，PDF/PNG 实际 hash 与 manifest 一致，无 `working.*` 平行 final，`state.final` 与 `final-version.json` 指向同一版本。
+   - 失败：省略 `--result-payload` 时仅接受已存在且键符合合同的 `result.json`；闭合后禁止 rollback/apply/review 修改，需继续迭代时用新 work 目录。
 
 ## 内容与证据规则
 
-- 每页只承担一个明确叙事角色，形成研究问题→方法→结果→限制的可讲顺序。按冻结听众调整详略，但不得自行改变听众、语言、页数或页序。
-- 术语、数字、单位、上下标、图号、图注、统计含义与结论强度必须忠于原材料。自己结果与他人工作分开；不能把“无显著差异”改写为“等效”，也不能把观察/模拟结果升级为临床或现实因果建议。
-- 每页主张、图表和备注新增事实都链接到实际 source SHA-256、PDF 页/XML 路径、图表号和最短充分原文。一个引文不能仅因包含某个数字就支持它；数字必须绑定正确行、列、组别和单位。
-- 扩写只能展开已有来源支持的内容，不得增加新机理、新结果或参考文献。压缩保留原语义锚点；换听众/语言保留相同证据映射。原文未报告、无法辨认或相互矛盾时如实保留，不能静默选择或补齐。
-- 备注提供解释、过渡和限制，不重复页面文字。重排被明确授权时，同步更新讲述顺序、上/下页过渡和内部引用。
-- 每页时间必须合计到冻结总时长，并标为规划估算；无实际演练不得声称精确计时。内容量明显超出页面时长时，应压缩或报告冲突，不得擅自加页。
+- 每页只承担一个叙事角色，按研究问题→方法→结果→限制组织；术语、数字、单位、上下标、图号、图注、统计含义和结论强度忠于原文。自己结果与他人工作分开；不得把“无显著差异”写成“等效”或把观察/模拟升级为因果建议。
+- 每个新增事实回到 source SHA-256、单页 locator 与最短充分原文。PDF locator 含范围或列表（如 `PDF p. 3-4`）会被拒绝；生成器在规范化 Unicode、连字符和空白后回读声明页，错页或拼接句子会被拒绝。
+- 表格逐行转录只有在独立提取的行列、组名、数值与 P 值全部匹配时才兼容。原生 chart 的每个 category/series 必须唯一绑定到 PDF 表格的实际行/列，均值单元格逐值核对；chart 的 `data_source_id` 必须同时出现在该页 `evidence` 中。
+- 扩写只展开已有来源支持的内容；压缩保留语义锚点；换听众/语言保持同一证据映射。未报告、无法辨认或矛盾之处如实保留。
+- 备注提供解释、过渡与限制，不复述页面文字；规划秒数之和等于冻结总时长，标为估算而非演练计时。
 
-## generate：真实模板与素材性质
+## generate：模板与素材
 
-依据 `references/interface.md` 创建源绑定的 `deck-spec.json`，然后：
+模板必须真实存在、hash 匹配并含真实 master/layout/theme/placeholders，而且不含既有页面；规格校验确切页数、听众/语言/时长、源 hash、逐页证据与备注。生成器使用实际 slide size 与 placeholder 类型/几何：优先以 BODY/SUBTITLE 槽位承载正文、OBJECT/PICTURE 槽位承载视觉对象；双槽位分别占用；单槽位或无正文槽位时在自身边界内划分；没有任何内容槽位才按页面比例回退。footer 与页码复用真实模板槽位。
 
-```bash
-python3 "$S/scripts/ppt_workflow.py" generate \
-  --spec /app/work/deck-spec.json --work /app/work --output /app/output
-```
+- 有合法数据且允许重绘时才生成原生可编辑 chart/table，并保留精确数据定位、原引文、categories、逐系列数值与绑定记录。
+- 只有原图或位图时保留 hash 并等比容纳，不拉伸、不造数、不放占位图或替代曲线。
+- 不栅格化文本、公式、原生 chart 或 SmartArt 来追求视觉效果。
 
-模板必须实际存在、hash 匹配并含真实 master/layout/theme/placeholders；生成器会检查确切页数、听众/语言/时长与 case 的一致性。不要从空白默认页冒充指定模板，也不要把预制正式答案当作生成。
+## edit/adapt：守恒与权限
 
-图表按素材性质处理：
+用 inventory 的稳定 `slide_id`、presentation `sldId`、slide part、对象 ID/唯一名称和源 hash 定位。支持 `replace_text`、`replace_notes`、`replace_chart_title` 与明确授权后的 `move_slide`。非目标 slide、notes、chart/SmartArt/公式/OLE/media、master/layout/theme 必须保持内容 hash。缺少 notes body、修改原生图表数据、增删页或重建特殊部件不强行执行，保留可用版本并报告 partial。
 
-- 有合法数据且任务允许重绘时，才从同一份数据生成原生可编辑 chart/table；保留精确数据定位、原引文、categories、逐系列数值和生成规格/脚本。
-- 只有原图或位图时，保留原图 hash 并等比缩放/裁切；不得按印象造数、插入占位图或生成替代曲线。
-- 不为追求视觉效果栅格化文本、公式、原生 chart 或 SmartArt。
+## 常见失败与处理
 
-## edit/adapt：导入真实 starting deck，不重建
+| 症状 | 原因 | 处理 |
+|---|---|---|
+| `Frozen audience/language/version mismatch`、页数或时长不符 | 规格与 case 冻结约束冲突 | 回读 case/task 改正规格；不得改约束或加页来迁就内容 |
+| `PDF locator must point to one page` / `quote is not supported` | locator 为多页范围，或引文不在声明页 | 改为一个 `PDF p. N` 并核对原文；跨页句拆成单页最短充分引文 |
+| `chart ... do not have one unambiguous source row/column binding` | 同页错行、组别交换、series 列歧义或表不可提取 | 逐单元格核对 PDF 表格行/列；扫描位图或跨页表保留 partial，不静默放过 |
+| `chart data_source_id must also appear in the slide evidence map` | 图表数据源未列入该页证据 | 把该 source 的 hash/locator/quote 加入 `evidence` |
+| `Source hash mismatch` / `Starting deck ... differs` | 输入材料或起始稿被改动 | 恢复原文件到冻结版本并核对 SHA-256；不要更新 hash 掩盖变化 |
+| `Target object not found` / `old text mismatch` / `Precondition hash mismatch` | 对象、文本或前置版本不符 | 重新读取当前已验收 head 的 inventory，按准确 ID/名称/原文重建 patch |
+| `Non-target slide changed` / `not allowed on edit path` | 操作波及非目标页或改母版/布局/主题 | 缩小 patch 到声明目标；需要整册变化时改为明确授权的重新生成路线 |
+| `Requested fonts unavailable` / `audit failed` | 系统缺字体、渲染不属于当前 deck 或版式越界 | 安装/指定可用字体并重渲染；保留真实 PDF/PNG，不把替代字体当验证通过 |
+| `Review ...` 拒绝重复/缺失页或非 pass | 评审未逐页覆盖实际 `slide_id` 或存在失败页 | 实际查看每页并修正；失败候选保留，必要时 rollback |
+| `finalize ... finalized as vNNN` / `contract-matching result.json` | 闭合后继续改版本，或缺合同结果 | 用新 work 目录继续迭代；补 `--result-payload` 或符合合同的 `result.json` |
+| 内容塞满、文字溢出或加页冲动 | 把摘要/段落整段搬入页面 | 压缩为一条主张与证据锚点；不得擅自改变页数，冲突写入不确定性 |
 
-先准备与实际 inventory 相符的 `edit-spec.json`，再逐字节导入：
+## 收尾检查清单
 
-```bash
-python3 "$S/scripts/ppt_workflow.py" import-baseline \
-  --deck /input/starting-deck.pptx --spec /app/work/edit-spec.json \
-  --work /app/work --output /app/output
-```
+- [ ] `/app/output/result.json` 的键与 `result-contract.json` 的 `result_keys` 完全一致，`case_id` 正确，状态与不确定性如实。
+- [ ] 页数、页序、每页叙事角色、备注、规划时长等于冻结任务；无未经授权的听众/语言/页序变化。
+- [ ] 每页 `evidence/*.json` 有 source hash、单页 locator、最短充分引文与语义锚点；chart 有逐行/逐列绑定，原图有 hash 与定位。
+- [ ] 每条数字、单位、图号、图注和统计表述已回查原文；未报告或矛盾之处保留说明。
+- [ ] `presentation.pptx` 可编辑，原生 chart/表格/图片关系与嵌入工作簿仍在；非目标部件与母版/布局未改。
+- [ ] `presentation.pdf`、`slides/page-*.png` 与 `render-report.json` 的 hash 一致，全部页面已实际查看。
+- [ ] 字体检查无缺失；目标软件/版本一致为 `verified`，否则已标 `unverified` 并保留真实渲染。
+- [ ] 版本链含每个明确修改、拒绝与回退记录；`final-version.json` 与 `state.final`、唯一 head 一致，无 `working.*` 残留。
+- [ ] 确认检查通过不等于科学正确：仍须人工/独立抽查证据与页面质量并写明评审者与限制。
 
-用 inventory 中的稳定 `slide_id`、presentation `sldId`、slide part、对象 `object_id`/唯一名称和源文件 hash 定位。目标页不存在、全 deck/目标页前置 hash 不符、原文字不符或对象不唯一时必须中止，不能寻找“看起来相似”的页面。
+## 不要做
 
-每个 patch 记录指令原文与来源、原因、目标、修改前后内容、前置/后置 deck hash、实际变更部件和验证状态。声明 `effects` 与 `authorization`；未明确授权的听众、语言、重排和页数变化会被拒绝。每个目标页必须同时给出保留的 `semantic_anchors` 与完整 `evidence_map`。
+- 不要先读完整篇论文或生成大清单再动手；先 `discover` 保存 partial，再按价值增量推进。
+- 不要猜测缺失的听众、语言、时长、页数、模板或起始稿，也不要为了让页面好看而加页、改页序或换模板。
+- 不要把摘要/段落整段塞进文本框、用整页截图替代可编辑对象、按印象造数或放占位图/扫描图取数。
+- 不要在编辑路线重建整册、另存覆盖母版/布局/主题、改动非目标 chart/embedding/notes，或用相似对象替代精确 old_text。
+- 不要把 PDF/PNG 旧渲染、`working.*` 或旧版本冒充分交付；不要声称技术 audit、review 全绿或检查器通过等于科学正确。
 
-支持 `replace_text`、`replace_notes`、`replace_chart_title`，以及明确授权后的 `move_slide`。例如：
+## 依赖与边界
 
-```bash
-python3 "$S/scripts/ppt_workflow.py" apply \
-  --patch /app/work/p001.json --work /app/work --output /app/output
-```
-
-编辑器直接改目标 slide/notes/chart XML，其余 ZIP 部件按内容保留。原生 chart 标题编辑不得替换 chart 类型或嵌入数据；非目标 chart/SmartArt/公式/OLE/media/notes 和 master/layout/theme 不得改变。缺少 notes body、要求修改原生图表数据、增删页或重建特殊部件时，不强行用整册另存实现；保留可用版本并报告 partial/限制。
-
-## 每个版本都必须真实渲染和审查
-
-```bash
-python3 "$S/scripts/ppt_workflow.py" render \
-  --version v002 --work /app/work --output /app/output
-python3 "$S/scripts/ppt_workflow.py" audit --version v002 --work /app/work
-python3 "$S/scripts/render_diff.py" \
-  --before /app/work/versions/v001/render/pages \
-  --after /app/work/versions/v002/render/pages \
-  --targets 4 --out /app/work/versions/v002/render-diff.json
-```
-
-记录 case 要求版本和实际 Office/LibreOffice 版本。只有一致时才声明目标版本验证通过；不一致时保留真实 PDF/PNG，但在合同允许字段标为 unverified/partial。没有真实引擎时不得伪造预览。
-
-逐页检查最终所有 PNG；修改页做前后渲染 diff，非修改页检查 OOXML 和像素变化。检查页数、对象可编辑性、文本/备注、图例与数字、图号/图注、字体/符号、模板槽位、页脚页码、裁切/拉伸和导出引擎。技术可打开不等于科学正确，audit 通过也不等于视觉或语义验收。
-
-实际查看和回查后写 `review.json`；只有全部页 pass 才能接受：
-
-```bash
-python3 "$S/scripts/ppt_workflow.py" review \
-  --version v002 --review /app/work/review-v002.json --work /app/work
-```
-
-发现问题则 `--reject`，保留失败版本和原因，不得伪称通过。后续 patch 只能从已验收 head 出发。
-
-## 不可变版本、回退和唯一 final
-
-版本链为 baseline→每个明确 patch 的候选→验收后的 final。每个版本保存 PPTX、inventory、证据、备注和适用时的 patch/diff/review/render/audit；deck 不可变且带代码 hash。
-
-```bash
-python3 "$S/scripts/ppt_workflow.py" rollback \
-  --to v002 --reason "actual rejection reason" --work /app/work --output /app/output
-```
-
-回退只能到已验收版本，会创建新的恢复版本并重新渲染；必须重算前后 diff、确认恢复 hash 和 final 指针，不能用 change log 冒充可恢复性。修正版基于恢复 head 新建 patch。
-
-最终闭合：
-
-```bash
-python3 "$S/scripts/ppt_workflow.py" finalize \
-  --version v005 --result-payload /app/work/result-payload.json \
-  --work /app/work --output /app/output
-```
-
-`result-payload.json` 必须恰好包含原合同键。finalize 只接受当前已验收 head，验证 PDF/PNG 属于同一 deck hash，并移除平行 working final。交付 `/app/output/presentation.pptx`、`presentation.pdf`、`slides/`、`evidence/`、`notes/`、`diff/`、版本/渲染/时间记录和最终 `result.json`。
-
-## 依赖与失败处置
-
-- Python 3；编辑路径需要 `lxml`。新建另需 `python-pptx==1.0.2`、Pillow；像素 diff 需要 Pillow。缺失时先检查导入，允许联网再用 `python3 -m pip install python-pptx==1.0.2 lxml Pillow`，失败则保留 partial。
-- 渲染需要 LibreOffice、Poppler（`pdftoppm`、`pdfinfo`、`pdffonts`）和 fontconfig（`fc-list`）。缺字体或目标版本不一致必须报告，不能把替代字体当作原字体验证。
-- 缺材料、缺图、位图无法取数、模板槽位不足、目标对象缺失、hash 变化、导出失败、内容溢出和无法完成视觉/证据核验分别记录；保留实际可用文件，不编造完成状态。
-- 当前边界：不支持在无 notes body 的起始页安全新增备注，不支持定向修改原生图表数据或重建 SmartArt/公式。这些需求应明确标为 partial，而不是破坏整册兼容性。
+- Python 3；编辑路径需 `lxml`。新建另需 `python-pptx==1.0.2`、Pillow；PDF 引文/表格回读需 `PyMuPDF==1.26.7`；像素 diff 需 Pillow。缺依赖先检查导入，允许联网时安装；失败则保留 partial，不跳过证据校验。
+- 渲染需 LibreOffice、Poppler（`pdftoppm`、`pdfinfo`、`pdffonts`）与 fontconfig（`fc-list`）。缺字体或版本不一致必须报告。
+- 不支持在无 notes body 的起始页新增备注、定向修改原生图表数据、重建 SmartArt/公式；这些需求保留 partial，不破坏整册兼容性。
+- 仅实测 LibreOffice 24.2.7.2；未声明 Microsoft PowerPoint 兼容。规划时间不是演练测量。闭幕后输出目录只读；继续迭代请使用新 work 目录。

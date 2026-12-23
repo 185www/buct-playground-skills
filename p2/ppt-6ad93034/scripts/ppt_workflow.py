@@ -18,7 +18,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -214,6 +216,12 @@ def save_state(work: Path, state: dict[str, Any]) -> None:
     atomic_json(work / "state.json", state)
 
 
+def require_not_final(state: dict[str, Any], action: str) -> None:
+    if state.get("final"):
+        raise PPTXError(f"{action} refused: output is already finalized as {state['final']}; "
+                        "start a new work directory to continue iterating")
+
+
 def version_dir(work: Path, version: str) -> Path:
     if not re.fullmatch(r"v\d{3,}", version):
         raise PPTXError("Invalid immutable version ID")
@@ -285,6 +293,149 @@ def source_registry(spec: dict[str, Any]) -> dict[str, Any]:
     return registry
 
 
+def normalize_source_text(text: Any) -> str:
+    """Normalize extraction artifacts without erasing scientific signs or numbers."""
+    text = unicodedata.normalize("NFKC", str(text))
+    text = text.translate(str.maketrans({"’": "'", "‘": "'", "–": "-", "—": "-", "−": "-"}))
+    text = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", text)
+    text = re.sub(r"\s+", " ", text).strip().lower()
+    text = re.sub(r"\s*([;:,.])\s*", r"\1", text)
+    text = re.sub(r"\s*=\s*", "=", text)
+    text = re.sub(r"\s+([\[\]()])", r"\1", text)
+    text = re.sub(r"([\[\]()])\s+", r"\1", text)
+    return text
+
+
+def pdf_locator_page(source: dict[str, Any], locator: Any, context: str) -> int | None:
+    if Path(source["path"]).suffix.lower() != ".pdf":
+        return None
+    if not isinstance(locator, str):
+        raise PPTXError(f"{context}: PDF evidence needs a textual one-page locator")
+    if re.search(r"\bPDF\s+pp?\.\s*\d+\s*(?:[-\u2013\u2014,/]|and|to)\s*\d+", locator, re.I):
+        raise PPTXError(f"{context}: PDF locator must point to one page, not a page range or list")
+    pages = [int(x) for x in re.findall(r"\bPDF\s+p\.\s*(\d+)\b", locator, re.I)]
+    if len(pages) != 1:
+        raise PPTXError(f"{context}: PDF locator must declare exactly one 'PDF p. N' page")
+    return pages[0]
+
+
+@lru_cache(maxsize=128)
+def pdf_page_text(path: str, sha256: str, page_number: int) -> str:
+    try:
+        import fitz
+    except ImportError as e:
+        raise PPTXError("PDF evidence validation requires PyMuPDF==1.26.7") from e
+    with fitz.open(path) as doc:
+        if page_number < 1 or page_number > len(doc):
+            raise PPTXError(f"Declared PDF page {page_number} is outside the {len(doc)}-page source")
+        return doc[page_number - 1].get_text("text")
+
+
+@lru_cache(maxsize=64)
+def pdf_page_tables(path: str, sha256: str, page_number: int) -> tuple[tuple[tuple[str, ...], ...], ...]:
+    """Return independently extracted table cells, not values supplied by the deck spec."""
+    try:
+        import fitz
+    except ImportError as e:
+        raise PPTXError("PDF table validation requires PyMuPDF==1.26.7") from e
+    with fitz.open(path) as doc:
+        if page_number < 1 or page_number > len(doc):
+            raise PPTXError(f"Declared PDF page {page_number} is outside the {len(doc)}-page source")
+        tables = doc[page_number - 1].find_tables().tables
+        return tuple(tuple(tuple("" if cell is None else str(cell) for cell in row)
+                           for row in table.extract()) for table in tables)
+
+
+def source_numbers(text: Any) -> list[str]:
+    return re.findall(r"(?<![A-Za-z])[-+]?\d+(?:\.\d+)?", str(text))
+
+
+def table_transcription_matches(quote: str, tables: tuple[tuple[tuple[str, ...], ...], ...]) -> bool:
+    """Accept legacy row-wise table transcriptions only when every cell binding matches."""
+    blocks = [b for b in re.split(r"\.\s+(?=[A-Za-z])", quote) if b.strip()]
+    if not blocks:
+        return False
+    for block in blocks:
+        block_norm = normalize_source_text(block)
+        matched = False
+        for table in tables:
+            if not table:
+                continue
+            aliases: dict[int, str] = {}
+            p_columns: set[int] = set()
+            for row in table:
+                for col, cell in enumerate(row):
+                    normalized = normalize_source_text(cell)
+                    group = re.match(r"([a-z][a-z0-9 _-]*?)\s*group\s*\(", normalized)
+                    if group:
+                        aliases[col] = group.group(1).strip()
+                    if "p-value" in normalized:
+                        p_columns.add(col)
+            if not aliases:
+                continue
+            positions = []
+            label_columns = set(range(min(set(aliases) | p_columns)))
+            for col, alias in aliases.items():
+                candidates = list(re.finditer(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", block_norm))
+                match = next((m for m in candidates if re.match(r"[-+]?\d", block_norm[m.end():].lstrip())), None)
+                if not match:
+                    break
+                positions.append((match.start(), match.end(), col))
+            if len(positions) != len(aliases):
+                continue
+            positions.sort()
+            expected_by_col = {}
+            for i, (_, end, col) in enumerate(positions):
+                next_start = positions[i + 1][0] if i + 1 < len(positions) else len(block_norm)
+                p_match = re.search(r"\bp=", block_norm[end:])
+                if p_match:
+                    next_start = min(next_start, end + p_match.start())
+                expected_by_col[col] = source_numbers(block_norm[end:next_start])
+            p_match = re.search(r"\bp=([-+]?\d+(?:\.\d+)?)", block_norm)
+            for row in table:
+                labels = [normalize_source_text(re.sub(r"\s+[abc]$", "", row[col]))
+                          for col in sorted(label_columns) if col < len(row)]
+                labels = [x for x in labels if x]
+                if not labels or not any(label in block_norm for label in labels):
+                    continue
+                if any(source_numbers(row[col]) != values for col, values in expected_by_col.items()):
+                    continue
+                if p_columns:
+                    if not p_match or any(source_numbers(row[col]) != [p_match.group(1)] for col in p_columns):
+                        continue
+                matched = True
+                break
+            if matched:
+                break
+        if not matched:
+            return False
+    return True
+
+
+def validate_source_quote(ev: dict[str, Any], source: dict[str, Any], context: str) -> None:
+    page = pdf_locator_page(source, ev.get("locator"), context)
+    if page is None:
+        return
+    quote = ev.get("quote")
+    page_text = pdf_page_text(source["path"], source["sha256"], page)
+    if normalize_source_text(quote) in normalize_source_text(page_text):
+        return
+    tables = pdf_page_tables(source["path"], source["sha256"], page)
+    if table_transcription_matches(quote, tables):
+        return
+    raise PPTXError(f"{context}: normalized quote is not supported by declared PDF page {page}")
+
+
+def validate_chart_evidence_coverage(slide: dict[str, Any]) -> None:
+    chart = slide.get("chart")
+    if not chart:
+        return
+    data_source = chart.get("data_source_id")
+    evidence = slide.get("evidence") if isinstance(slide.get("evidence"), list) else []
+    if data_source and not any(ev.get("source_id") == data_source for ev in evidence if isinstance(ev, dict)):
+        raise PPTXError(f"{slide.get('slide_id')}: chart data_source_id must also appear in the slide evidence map")
+
+
 def validate_evidence(items: Any, registry: dict[str, Any], slide_id: str) -> None:
     if not isinstance(items, list) or not items:
         raise PPTXError(f"{slide_id}: every slide needs minimum sufficient evidence")
@@ -296,6 +447,70 @@ def validate_evidence(items: Any, registry: dict[str, Any], slide_id: str) -> No
             raise PPTXError(f"{slide_id}: evidence source hash mismatch")
         if not ev.get("locator") or not ev.get("quote"):
             raise PPTXError(f"{slide_id}: evidence needs a precise locator and shortest sufficient original quote")
+        validate_source_quote(ev, registry[sid], slide_id)
+
+
+def validate_chart_source_binding(chart: dict[str, Any], source: dict[str, Any], slide_id: str) -> None:
+    """Bind every category/series value to independently extracted PDF table cells."""
+    page = pdf_locator_page(source, chart.get("data_locator"), f"{slide_id} chart")
+    if page is None:
+        raise PPTXError(f"{slide_id}: native chart binding currently requires a paginated PDF table source")
+    validate_source_quote({"locator": chart["data_locator"], "quote": chart["data_quote"]}, source,
+                          f"{slide_id} chart data_quote")
+    tables = pdf_page_tables(source["path"], source["sha256"], page)
+    categories = chart.get("categories", [])
+    series = chart.get("series", [])
+    scope_match = re.search(r"\b([A-Za-z][A-Za-z0-9]*)\s+rows?\b", chart["data_locator"])
+    scope = normalize_source_text(scope_match.group(1)) if scope_match else None
+    bindings = []
+    for table_index, table in enumerate(tables):
+        series_columns = {}
+        for s in series:
+            name = normalize_source_text(s.get("name", ""))
+            columns = {col for row in table for col, cell in enumerate(row)
+                       if re.search(r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])",
+                                    normalize_source_text(cell))}
+            if len(columns) != 1:
+                series_columns = {}
+                break
+            series_columns[s["name"]] = columns.pop()
+        if len(series_columns) != len(series):
+            continue
+        group = ""
+        row_matches: dict[int, list[tuple[int, list[str]]]] = {i: [] for i in range(len(categories))}
+        for row_index, row in enumerate(table):
+            first = normalize_source_text(re.sub(r"\s+[abc]$", "", row[0] if row else ""))
+            second = normalize_source_text(re.sub(r"\s+[abc]$", "", row[1] if len(row) > 1 else ""))
+            if first:
+                group = first
+            combined = " ".join(x for x in (group, first, second) if x)
+            for cat_index, category in enumerate(categories):
+                cat = normalize_source_text(category)
+                if cat not in combined or (scope and scope not in combined):
+                    continue
+                row_matches[cat_index].append((row_index, list(row)))
+        if any(len(rows) != 1 for rows in row_matches.values()):
+            continue
+        candidate = []
+        valid = True
+        for cat_index, category in enumerate(categories):
+            row_index, row = row_matches[cat_index][0]
+            for s in series:
+                col = series_columns[s["name"]]
+                actual = source_numbers(row[col]) if col < len(row) else []
+                if not actual or not math.isclose(float(s["values"][cat_index]), float(actual[0]),
+                                                  rel_tol=0.0, abs_tol=1e-12):
+                    valid = False
+                    break
+                candidate.append({"category": category, "series": s["name"], "table_row": row_index,
+                                  "table_column": col, "source_cell": row[col]})
+            if not valid:
+                break
+        if valid:
+            bindings.append({"table_index": table_index, "pdf_page": page, "cells": candidate})
+    if len(bindings) != 1:
+        raise PPTXError(f"{slide_id}: chart category/series values do not have one unambiguous source row/column binding")
+    chart["source_binding_validation"] = {"status": "verified", **bindings[0]}
 
 
 def validate_spec(spec: dict[str, Any], discovery: dict[str, Any]) -> dict[str, Any]:
@@ -325,6 +540,7 @@ def validate_spec(spec: dict[str, Any], discovery: dict[str, Any]) -> dict[str, 
     registry = source_registry(spec)
     for slide in slides:
         validate_evidence(slide.get("evidence"), registry, slide["slide_id"])
+        validate_chart_evidence_coverage(slide)
         if not slide.get("notes") or slide["notes"].strip() in (slide.get("body", "") if isinstance(slide.get("body"), str) else ""):
             raise PPTXError(f"{slide['slide_id']}: notes must add explanation/transition/limits, not repeat page text")
         chart = slide.get("chart")
@@ -339,6 +555,9 @@ def validate_spec(spec: dict[str, Any], discovery: dict[str, Any]) -> dict[str, 
                 if not series["values"] or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x)
                                                for x in series["values"]):
                     raise PPTXError("Native chart values must be finite source numbers, never placeholder curves")
+            if not chart.get("categories") or not chart.get("series"):
+                raise PPTXError("Native chart requires non-empty categories and series")
+            validate_chart_source_binding(chart, registry[chart["data_source_id"]], slide["slide_id"])
         image = slide.get("image")
         if image:
             if image.get("source_id") not in registry:
@@ -359,7 +578,32 @@ def set_text_shape(shape: Any, text: str, size: int | None = None) -> None:
                 run.font.size = __import__("pptx").util.Pt(size)
 
 
-def build_deck(spec: dict[str, Any], out_path: Path) -> None:
+def ratio_box(prs: Any, left: float, top: float, width: float, height: float) -> tuple[int, int, int, int]:
+    return (int(prs.slide_width * left), int(prs.slide_height * top),
+            int(prs.slide_width * width), int(prs.slide_height * height))
+
+
+def shape_box(shape: Any) -> tuple[int, int, int, int]:
+    return int(shape.left), int(shape.top), int(shape.width), int(shape.height)
+
+
+def box_record(box: tuple[int, int, int, int]) -> dict[str, int]:
+    return {"left": box[0], "top": box[1], "width": box[2], "height": box[3]}
+
+
+def apply_box(shape: Any, box: tuple[int, int, int, int]) -> None:
+    shape.left, shape.top, shape.width, shape.height = box
+
+
+def split_slot(box: tuple[int, int, int, int]) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Split one real content slot; never use fixed inches or escape its boundaries."""
+    x, y, w, h = box
+    gap = int(w * 0.035)
+    left_w = int((w - gap) * 0.48)
+    return (x, y, left_w, h), (x + left_w + gap, y, w - left_w - gap, h)
+
+
+def build_deck(spec: dict[str, Any], out_path: Path) -> list[dict[str, Any]]:
     try:
         from pptx import Presentation
         from pptx.chart.data import CategoryChartData
@@ -376,6 +620,7 @@ def build_deck(spec: dict[str, Any], out_path: Path) -> None:
         raise PPTXError("Generation template must contain master/layouts but no pre-existing slides; use edit for a starting deck")
     prs.core_properties.title = spec.get("title", "Academic presentation")
     prs.core_properties.subject = "Evidence-led academic presentation"
+    geometry_records = []
     for idx, slide_spec in enumerate(spec["slides"], 1):
         layout_ref = slide_spec.get("layout", 1 if idx > 1 else 0)
         if isinstance(layout_ref, int):
@@ -391,35 +636,80 @@ def build_deck(spec: dict[str, Any], out_path: Path) -> None:
             layout_name = layout.name
         slide = prs.slides.add_slide(layout)
         slide._element.cSld.set("name", slide_spec["slide_id"])
+        from pptx.enum.shapes import PP_PLACEHOLDER
+        title_types = {PP_PLACEHOLDER.TITLE, PP_PLACEHOLDER.CENTER_TITLE}
+        content_types = {PP_PLACEHOLDER.BODY, PP_PLACEHOLDER.OBJECT, PP_PLACEHOLDER.SUBTITLE,
+                         PP_PLACEHOLDER.PICTURE}
+        title_layout = next((p for p in layout.placeholders if p.placeholder_format.type in title_types), None)
         title = slide.shapes.title
+        title_origin = "layout-title-placeholder"
         if title is None:
-            title = slide.shapes.add_textbox(Inches(0.6), Inches(0.3), prs.slide_width - Inches(1.2), Inches(0.8))
+            title_box = shape_box(title_layout) if title_layout is not None else ratio_box(prs, .05, .04, .90, .12)
+            title = slide.shapes.add_textbox(*title_box)
+            title_origin = "layout-title-placeholder" if title_layout is not None else "page-ratio-fallback"
         title.name = "claim-title"
-        set_text_shape(title, slide_spec["title"], 25 if idx > 1 else 30)
+        title_size = max(18, min(30, round(shape_box(title)[3] / prs.slide_height * 200)))
+        set_text_shape(title, slide_spec["title"], title_size)
         body_text = slide_spec.get("body", "")
         if isinstance(body_text, list):
             body_text = "\n".join(body_text)
-        body = None
-        for ph in slide.placeholders:
-            if ph == title:
-                continue
-            if getattr(ph, "has_text_frame", False):
-                body = ph
-                break
-        if body is None:
-            body = slide.shapes.add_textbox(Inches(0.7), Inches(1.35), Inches(11.8), Inches(4.8))
-        body.name = "page-body"
+        content = [p for p in slide.placeholders if p.placeholder_format.type in content_types and p != title]
+        text_slots = [p for p in content if p.placeholder_format.type != PP_PLACEHOLDER.PICTURE and p.has_text_frame]
+        picture_slots = [p for p in content if p.placeholder_format.type == PP_PLACEHOLDER.PICTURE]
         has_visual = bool(slide_spec.get("chart") or slide_spec.get("image") or slide_spec.get("table"))
+        # Caption/body slots take precedence over generic OBJECT slots for page text.
+        caption_slots = [p for p in text_slots
+                         if p.placeholder_format.type in {PP_PLACEHOLDER.BODY, PP_PLACEHOLDER.SUBTITLE}]
+        body = caption_slots[0] if caption_slots else (text_slots[0] if text_slots else None)
+        visual_slot = None
+        geometry_origin = "layout-placeholders"
         if has_visual:
-            body.left, body.top, body.width, body.height = Inches(0.65), Inches(1.35), Inches(5.15), Inches(4.95)
-        set_text_shape(body, body_text, 17 if has_visual else 20)
+            if picture_slots:
+                visual_slot = picture_slots[0]
+                visual_box = shape_box(visual_slot)
+                if body is None:
+                    body_box, visual_box = split_slot(visual_box)
+                    apply_box(visual_slot, visual_box)
+                    body = slide.shapes.add_textbox(*body_box)
+                    geometry_origin = "single-picture-placeholder-split"
+            else:
+                other = [p for p in content if p != body]
+                visual_slot = next((p for p in other if p.placeholder_format.type == PP_PLACEHOLDER.OBJECT),
+                                   other[0] if other else None)
+                if visual_slot is not None:
+                    visual_box = shape_box(visual_slot)
+                    if body is None:
+                        body_box, visual_box = split_slot(visual_box)
+                        apply_box(visual_slot, visual_box)
+                        body = slide.shapes.add_textbox(*body_box)
+                        geometry_origin = "single-content-placeholder-split"
+                elif body is not None:
+                    body_box, visual_box = split_slot(shape_box(body))
+                    apply_box(body, body_box)
+                    geometry_origin = "single-layout-content-placeholder-split"
+                else:
+                    body_box = ratio_box(prs, .05, .18, .40, .65)
+                    visual_box = ratio_box(prs, .50, .18, .45, .65)
+                    body = slide.shapes.add_textbox(*body_box)
+                    geometry_origin = "page-ratio-fallback-no-content-slot"
+        else:
+            visual_box = None
+            if body is None:
+                body_box = ratio_box(prs, .06, .20, .88, .62)
+                body = slide.shapes.add_textbox(*body_box)
+                geometry_origin = "page-ratio-fallback-no-body-slot"
+        body.name = "page-body"
+        body_box = shape_box(body)
+        base_size = 17 if has_visual else 20
+        body_size = max(12, min(22, round(base_size * min(1.15, body_box[2] / max(1, prs.slide_width * .38)))))
+        set_text_shape(body, body_text, body_size)
         if slide_spec.get("chart"):
             c = slide_spec["chart"]
             data = CategoryChartData()
             data.categories = c["categories"]
             for series in c["series"]:
                 data.add_series(series["name"], series["values"])
-            x, y, cx, cy = Inches(6.05), Inches(1.45), Inches(6.55), Inches(4.35)
+            x, y, cx, cy = visual_box
             shape = slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, x, y, cx, cy, data)
             shape.name = "native-evidence-chart"
             chart = shape.chart
@@ -436,7 +726,7 @@ def build_deck(spec: dict[str, Any], out_path: Path) -> None:
             chart.value_axis.tick_labels.font.size = Pt(10)
         if slide_spec.get("image"):
             im = slide_spec["image"]
-            box = (Inches(6.05), Inches(1.45), Inches(6.55), Inches(4.35))
+            box = visual_box
             with Image.open(im["path"]) as img:
                 iw, ih = img.size
             ratio = min(box[2] / iw, box[3] / ih)
@@ -449,8 +739,7 @@ def build_deck(spec: dict[str, Any], out_path: Path) -> None:
             rows = t.get("rows")
             if not rows or not all(len(r) == len(rows[0]) for r in rows):
                 raise PPTXError("Native table rows must be non-empty and rectangular")
-            shape = slide.shapes.add_table(len(rows), len(rows[0]), Inches(6.05), Inches(1.55),
-                                           Inches(6.45), Inches(3.9))
+            shape = slide.shapes.add_table(len(rows), len(rows[0]), *visual_box)
             shape.name = "native-evidence-table"
             for r, row in enumerate(rows):
                 for col, value in enumerate(row):
@@ -458,17 +747,31 @@ def build_deck(spec: dict[str, Any], out_path: Path) -> None:
                     for p in shape.table.cell(r, col).text_frame.paragraphs:
                         for run in p.runs:
                             run.font.size = Pt(11)
-        # Editable source footer and slide number; no bitmap text overlay.
-        footer = slide.shapes.add_textbox(Inches(0.65), Inches(6.72), Inches(11.2), Inches(0.35))
-        footer.name = "source-footer"
-        set_text_shape(footer, slide_spec.get("footer", "Evidence: see per-slide evidence record"), 9)
-        num = slide.shapes.add_textbox(Inches(12.15), Inches(6.72), Inches(0.5), Inches(0.35))
-        num.name = "slide-number"
-        set_text_shape(num, str(idx), 9)
+        # Reuse real footer/slide-number geometry when supplied; only blank templates use ratios.
+        slot_geometry = {}
+        for kind, name, text, fallback in (
+                (PP_PLACEHOLDER.FOOTER, "source-footer",
+                 slide_spec.get("footer", "Evidence: see per-slide evidence record"), ratio_box(prs, .05, .92, .83, .045)),
+                (PP_PLACEHOLDER.SLIDE_NUMBER, "slide-number", str(idx), ratio_box(prs, .91, .92, .04, .045))):
+            layout_slot = next((p for p in layout.placeholders if p.placeholder_format.type == kind), None)
+            existing = next((p for p in slide.placeholders if layout_slot is not None and
+                             p.placeholder_format.idx == layout_slot.placeholder_format.idx), None)
+            box = shape_box(layout_slot) if layout_slot is not None else fallback
+            slot = existing if existing is not None else slide.shapes.add_textbox(*box)
+            if existing is not None:
+                apply_box(slot, box)
+            slot.name = name
+            set_text_shape(slot, text, 9)
+            slot_geometry[name] = box_record(box)
         notes = slide.notes_slide.notes_text_frame
         if notes is None:
             raise PPTXError("Template/engine did not provide an editable notes body")
         notes.text = slide_spec["notes"]
+        geometry_records.append({"slide_id": slide_spec["slide_id"], "layout": layout_name,
+                                 "slide_width": prs.slide_width, "slide_height": prs.slide_height,
+                                 "geometry_origin": geometry_origin, "title": box_record(shape_box(title)),
+                                 "body": box_record(body_box), "visual": box_record(visual_box) if visual_box else None,
+                                 **slot_geometry})
     require_dir(out_path.parent)
     tmp = out_path.with_suffix(".tmp.pptx")
     prs.save(str(tmp))
@@ -495,6 +798,7 @@ def build_deck(spec: dict[str, Any], out_path: Path) -> None:
             themed[name] = serialize(root)
     write_package(tmp, out_path, themed)
     tmp.unlink()
+    return geometry_records
 
 
 def save_evidence(vdir: Path, spec_slides: list[dict[str, Any]]) -> None:
@@ -508,6 +812,7 @@ def save_evidence(vdir: Path, spec_slides: list[dict[str, Any]]) -> None:
                 "source_sha256": next(x["sha256"] for x in s["evidence"] if x["source_id"] == s["chart"]["data_source_id"]),
                 "locator": s["chart"]["data_locator"], "original_quote": s["chart"]["data_quote"],
                 "categories": s["chart"]["categories"], "series": s["chart"]["series"],
+                "source_binding_validation": copy.deepcopy(s["chart"].get("source_binding_validation")),
             } if s.get("chart") else None),
             "image_binding": copy.deepcopy(s.get("image")) if s.get("image") else None,
         })
@@ -559,6 +864,7 @@ def import_baseline(args: argparse.Namespace) -> None:
     by_id = {s["slide_id"]: s for s in inv["slides"]}
     for s in spec["slides"]:
         validate_evidence(s.get("evidence"), registry, s["slide_id"])
+        validate_chart_evidence_coverage(s)
         actual = by_id.get(s["slide_id"])
         if actual is None:
             raise PPTXError(f"Edit specification target is absent from starting deck: {s['slide_id']}")
@@ -593,7 +899,9 @@ def generate(args: argparse.Namespace) -> None:
     vdir = version_dir(work, version)
     require_dir(vdir)
     deck = vdir / "deck.pptx"
-    build_deck(spec, deck)
+    geometry = build_deck(spec, deck)
+    atomic_json(vdir / "layout-geometry.json", {"slide_size": {"width": geometry[0]["slide_width"],
+                "height": geometry[0]["slide_height"]}, "slides": geometry})
     atomic_json(vdir / "deck-spec.json", spec)
     atomic_json(work / "sources.json", registry)
     save_evidence(vdir, spec["slides"])
@@ -682,6 +990,7 @@ def apply_patch(args: argparse.Namespace) -> None:
     for op in patch["operations"]:
         if op.get("op") in {"replace_text", "replace_notes", "replace_chart_title"}:
             validate_evidence(op.get("evidence"), registry, op.get("slide_id", "unknown-slide"))
+    require_not_final(state, "apply")
     version = next_version(state)
     vdir = version_dir(work, version)
     if vdir.exists():
@@ -924,6 +1233,7 @@ def review(args: argparse.Namespace) -> None:
     version, rec, vdir = get_version(work, state, args.version)
     review_obj = load_json(args.review)
     if args.reject:
+        require_not_final(state, "review --reject")
         rec["accepted"] = False
         rec["review_status"] = "rejected"
         atomic_json(vdir / "review.json", review_obj)
@@ -942,6 +1252,7 @@ def review(args: argparse.Namespace) -> None:
     if (len(pages) != rec["slide_count"] or len(set(reviewed_ids)) != len(reviewed_ids)
             or set(reviewed_ids) != set(expected_ids) or any(p.get("status") != "pass" for p in pages)):
         raise PPTXError("Every actual slide_id must appear exactly once with an individual passing review")
+    require_not_final(state, "review")
     rec["accepted"] = True
     rec["review_status"] = "accepted"
     atomic_json(vdir / "review.json", review_obj)
@@ -958,6 +1269,7 @@ def rollback(args: argparse.Namespace) -> None:
     head_id, head_rec, head_dir = get_version(work, state, None)
     if head_id == target_id:
         raise PPTXError("Head already equals rollback destination")
+    require_not_final(state, "rollback")
     version = next_version(state)
     vdir = require_dir(version_dir(work, version))
     copy_file(target_dir / "deck.pptx", vdir / "deck.pptx")
@@ -1017,11 +1329,18 @@ def finalize(args: argparse.Namespace) -> None:
         if file_digest(page) != expected_pages[page.name]:
             raise PPTXError(f"Actual rendered PNG hash does not match its manifest: {page.name}")
     payload = load_json(args.result_payload) if args.result_payload else None
+    contract = load_json(work / "result-contract.json")
+    expected = set(contract["result_keys"])
     if payload is not None:
-        contract = load_json(work / "result-contract.json")
-        expected = set(contract["result_keys"])
         if set(payload) != expected or payload.get("case_id") != discovery["case_id"]:
             raise PPTXError("result payload must contain exactly the original case_id/output_contract keys")
+    else:
+        existing_result = out / "result.json"
+        if not existing_result.is_file():
+            raise PPTXError("finalize requires --result-payload or an existing contract-matching result.json")
+        current = load_json(existing_result)
+        if set(current) != expected or current.get("case_id") != discovery["case_id"]:
+            raise PPTXError("Existing result.json must still contain exactly the original case_id/output_contract keys")
     copy_file(vdir / "deck.pptx", out / "presentation.pptx")
     copy_file(vdir / "render" / "deck.pdf", out / "presentation.pdf")
     require_dir(out / "slides")
