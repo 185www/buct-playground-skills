@@ -7,7 +7,7 @@
   "properties": {
     "case_id": {"type": "string"},
     "status": {"enum": ["in_progress", "success", "partial", "failed"]},
-    "sources": {"type": "object"}, "uncertainty": {"type": "array"},
+    "sources": {"type": "object"}, "source_status": {"type": "object"}, "uncertainty": {"type": "array"},
     "change_records": {"type": "array"}, "data_profile": {"type": "object"},
     "field_mapping": {"type": "object"}, "cleaning": {"type": "object"},
     "analyses": {"type": "object"}, "figures": {"type": "object"},

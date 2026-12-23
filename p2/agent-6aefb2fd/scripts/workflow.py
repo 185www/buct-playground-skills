@@ -33,7 +33,8 @@ SCHEMA_VERSION = "1.0.0"
 MISSING_DEFAULT = ["", "NA", "N/A", "NaN", "nan", "null", "None"]
 AUTO_PATHS = {
     "case_id": "case_id", "status": "status", "run_status": "status",
-    "sources": "sources", "source": "sources", "uncertainty": "uncertainty",
+    "sources": "sources", "source": "sources", "source_status": "source_status",
+    "source_states": "source_status", "uncertainty": "uncertainty",
     "uncertainties": "uncertainty", "change_records": "change_records",
     "changes": "change_records", "data_profile": "data_profile",
     "input_profile": "data_profile", "field_mapping": "field_mapping",
@@ -204,9 +205,20 @@ def contract_spec(case):
     if contract is None:
         raise StageError("task_contract_failure", "case.json has no output_contract")
     if isinstance(contract, dict) and "properties" in contract:
-        required = set(contract.get("required", contract["properties"].keys()))
-        return {k: dict(v, required=k in required) if isinstance(v, dict) else
-                {"required": k in required} for k, v in contract["properties"].items()}
+        properties = contract["properties"]
+        required = set(contract.get("required", properties.keys()))
+        answer = {}
+        for k, v in properties.items():
+            child = dict(v) if isinstance(v, dict) else {}
+            # Keep any JSON-Schema object-level `required` list intact; the top-level
+            # requirement flag lives under its own key so recursion is not clobbered.
+            child["field_required"] = k in required
+            answer[k] = child
+        # A required key with no declared subschema must still be projected/validated;
+        # dropping it silently would let a closed result omit a required contract field.
+        for key in sorted(required - set(properties)):
+            answer[str(key)] = {"field_required": True, "undeclared_required": True}
+        return answer
     if isinstance(contract, dict) and "fields" in contract:
         return contract_spec({"output_contract": contract["fields"]})
     if isinstance(contract, dict):
@@ -248,9 +260,50 @@ def get_path(value, path):
     return current
 
 
+def allows_null(spec):
+    kind = spec.get("type")
+    kinds = kind if isinstance(kind, list) else [kind] if kind else []
+    return "null" in kinds or spec.get("nullable") is True
+
+
+def field_required(spec):
+    """Top-level contract requirement, separate from a JSON-Schema `required` list."""
+    if "field_required" in spec:
+        return bool(spec["field_required"])
+    value = spec.get("required", True)
+    return True if isinstance(value, list) else bool(value)
+
+
 def adapt_type(value, spec):
-    if isinstance(value, dict) and spec.get("type") == "array":
+    kind = spec.get("type")
+    kinds = kind if isinstance(kind, list) else [kind] if kind else []
+    if isinstance(value, dict) and "array" in kinds:
         return list(value.values())
+    return value
+
+
+def project_value(value, spec, path):
+    """Recursively shape canonical data without opening a closed subschema."""
+    value = adapt_type(value, spec)
+    if value is None:
+        return None
+    properties = spec.get("properties")
+    if isinstance(value, dict) and isinstance(properties, dict):
+        projected = {}
+        for key, child_spec in properties.items():
+            child = value.get(key)
+            projected[key] = project_value(child, child_spec, f"{path}.{key}") if isinstance(child_spec, dict) else child
+        additional = spec.get("additionalProperties", True)
+        if additional is not False:
+            for key, child in value.items():
+                if key not in properties:
+                    projected[key] = project_value(child, additional, f"{path}.{key}") if isinstance(additional, dict) else child
+        return projected
+    if isinstance(value, dict) and spec.get("additionalProperties") is False:
+        return {}
+    items = spec.get("items")
+    if isinstance(value, list) and isinstance(items, dict):
+        return [project_value(item, items, f"{path}[{index}]") for index, item in enumerate(value)]
     return value
 
 
@@ -269,7 +322,7 @@ def project_result(canonical, spec, mapping):
             rule = {"path": rule}
         if rule is None:
             result[key] = None
-            if field_spec.get("required", True):
+            if field_required(field_spec):
                 unresolved.append(key)
             continue
         try:
@@ -278,10 +331,13 @@ def project_result(canonical, spec, mapping):
             value = get_path(canonical, rule["path"])
             if rule.get("shape") == "list" and isinstance(value, dict):
                 value = list(value.values())
-            result[key] = adapt_type(value, field_spec)
+            result[key] = project_value(value, field_spec, key)
+            # A resolved JSON null is valid when the actual schema permits null.
+            if value is None and field_required(field_spec) and not allows_null(field_spec):
+                unresolved.append(key)
         except StageError:
             result[key] = None
-            if field_spec.get("required", True):
+            if field_required(field_spec):
                 unresolved.append(key)
     if "case_id" not in result:
         result["case_id"] = canonical["case_id"]
@@ -292,18 +348,50 @@ def validate_result_types(result, spec, final=False):
     problems = []
     type_map = {"object": dict, "array": list, "string": str, "number": (int, float),
                 "integer": int, "boolean": bool}
-    for key, field_spec in spec.items():
-        value = result.get(key)
-        required = field_spec.get("required", True)
-        if final and required and (value is None or value == ""):
-            problems.append(f"required field is empty: {key}")
+
+    def matches_type(value, kind):
+        if kind not in type_map:
+            return True
+        if kind in {"number", "integer"} and isinstance(value, bool):
+            return False
+        return isinstance(value, type_map[kind])
+
+    def validate(value, field_spec, path, required, parent_has_key=True):
+        if final and required and (not parent_has_key or value is None and not allows_null(field_spec) or value == ""):
+            problems.append(f"required field is empty: {path}")
+            return
+        if value is None:
+            return
         kind = field_spec.get("type")
         kinds = kind if isinstance(kind, list) else [kind] if kind else []
-        if value is not None and kinds and "null" not in kinds:
-            if not any(isinstance(value, type_map[k]) for k in kinds if k in type_map):
-                problems.append(f"type mismatch: {key}; expected {kind}")
+        if kinds and not any(matches_type(value, k) for k in kinds):
+            problems.append(f"type mismatch: {path}; expected {kind}")
+            return
         if isinstance(value, float) and not math.isfinite(value):
-            problems.append(f"non-finite number: {key}")
+            problems.append(f"non-finite number: {path}")
+        if isinstance(value, dict):
+            properties = field_spec.get("properties", {})
+            if isinstance(properties, dict):
+                raw_required = field_spec.get("required", [])
+                required_names = set(raw_required) if isinstance(raw_required, (list, tuple)) else set()
+                for key, child_spec in properties.items():
+                    if isinstance(child_spec, dict):
+                        validate(value.get(key), child_spec, f"{path}.{key}", key in required_names, key in value)
+                # JSON Schema may require a key that the subschema never declares; it
+                # cannot be satisfied silently by omission from a closed projection.
+                for key in sorted(required_names - set(properties)):
+                    child = value.get(key)
+                    if key not in value or child is None or child == "":
+                        problems.append(f"required field is empty: {path}.{key}")
+                if field_spec.get("additionalProperties") is False:
+                    for key in sorted(set(value) - set(properties)):
+                        problems.append(f"additional property is closed: {path}.{key}")
+        if isinstance(value, list) and isinstance(field_spec.get("items"), dict):
+            for index, item in enumerate(value):
+                validate(item, field_spec["items"], f"{path}[{index}]", True)
+
+    for key, field_spec in spec.items():
+        validate(result.get(key), field_spec, key, field_required(field_spec), key in result)
     return problems
 
 
@@ -351,7 +439,7 @@ def quick_profile(path, relative, max_rows=8):
 def initial_canonical(case_id, code_hash, run_id, revision):
     return {
         "case_id": case_id, "status": "in_progress", "sources": {},
-        "uncertainty": [], "change_records": [], "data_profile": {},
+        "source_status": {}, "uncertainty": [], "change_records": [], "data_profile": {},
         "field_mapping": {}, "cleaning": {}, "analyses": {}, "figures": {},
         "queries": {}, "artifacts": {"report": "report.md"}, "quality": {},
         "errors": [], "task_responses": {}, "run": {
@@ -359,6 +447,34 @@ def initial_canonical(case_id, code_hash, run_id, revision):
             "revision": revision, "code_sha256": code_hash,
             "manifest": "run-manifest.json"},
     }
+
+
+def make_plan_draft(case_id, profiles):
+    """Create an early source-bound skeleton, never an executable scientific plan."""
+    sources = []
+    used_ids = set()
+    for rel, profile in profiles.items():
+        if profile.get("status") != "available":
+            continue
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(rel).stem).strip("_") or "source"
+        if not stem[0].isalpha():
+            stem = "source_" + stem
+        source_id, suffix = stem, 2
+        while source_id in used_ids:
+            source_id = f"{stem}_{suffix}"
+            suffix += 1
+        used_ids.add(source_id)
+        source = {"source_id": source_id, "path": rel,
+                  "format": Path(rel).suffix.lower().lstrip("."), "max_rows": 100000,
+                  "columns": {}}
+        if source["format"] in {"sqlite", "sqlite3", "db"}:
+            source["query"] = ""
+        sources.append(source)
+    return {"plan_version": "1.0", "case_id": case_id, "draft": True,
+            "scientific_design": {"status": "needs_confirmation",
+                                  "required_before_run": "Confirm task questions, source roles, joins, cleaning rules, estimands, independent sampling units, analyses, figures and contract mappings against task.md and the data dictionary."},
+            "sources": sources, "joins": [], "cleaning": {}, "analyses": [], "figures": [],
+            "task_responses": [], "output_mapping": {}, "report": {"formats": ["html"]}}
 
 
 def discover(args, preserve_manifest=True):
@@ -385,27 +501,63 @@ def discover(args, preserve_manifest=True):
                     "created_at": now(), "input_root": str(input_root),
                     "work_root": str(work), "output_root": str(output),
                     "code_sha256": code_hash, "stages": {}, "history": []}
-    profiles = {}
+    profiles, source_status, discovery_errors = {}, {}, []
+    recognized = {".csv", ".tsv", ".txt", ".json", ".xlsx", ".xls", ".sqlite", ".sqlite3", ".db"}
     for rel, meta in hashes.items():
-        if rel in {"case.json", "task.md"}:
+        if rel in {"case.json", "task.md"} or Path(rel).suffix.lower() not in recognized:
             continue
-        if Path(rel).suffix.lower() in {".csv", ".tsv", ".txt", ".json", ".xlsx", ".xls", ".sqlite", ".sqlite3", ".db"}:
-            profiles[rel] = quick_profile(input_root / rel, rel)
+        try:
+            profile = quick_profile(input_root / rel, rel)
+            profile = {"path": rel, "status": "available", **profile}
+            source_status[rel] = {"path": rel, "status": "available", "sha256": meta["sha256"]}
+        except StageError as exc:
+            # A broken profile is a source failure, not an empty table and not a reason
+            # to discard other independently readable sources.
+            error = exc.as_dict("discover")
+            error["details"] = dict(error.get("details", {}), source_path=rel)
+            profile = {"path": rel, "status": "failed", "kind": "unavailable", "error": error}
+            source_status[rel] = {"path": rel, "status": "failed", "sha256": meta["sha256"], "error": error}
+            discovery_errors.append(error)
+        profiles[rel] = profile
     manifest.update({"input_hashes": hashes, "ignored_inputs": ignored,
                      "case_id": case_id, "task_sha256": hashes["task.md"]["sha256"],
                      "case_sha256": hashes["case.json"]["sha256"],
                      "code_sha256": code_hash, "last_discover_at": now()})
     dump_json(manifest_path, manifest)
     discovery = {"case_id": case_id, "contract_fields": spec, "input_hashes": hashes,
-                 "ignored_inputs": ignored, "profiles": profiles,
-                 "task_excerpt": task_text[:12000], "code_sha256": code_hash,
-                 "run_id": run_id, "revision": revision}
+                 "ignored_inputs": ignored, "profiles": profiles, "source_status": source_status,
+                 "available_sources": [rel for rel, state in source_status.items() if state["status"] == "available"],
+                 "failed_sources": [rel for rel, state in source_status.items() if state["status"] == "failed"],
+                 "errors": discovery_errors, "task_excerpt": task_text[:12000],
+                 "code_sha256": code_hash, "run_id": run_id, "revision": revision}
     dump_json(work / "discovery.json", discovery)
+    draft_path = work / "plan.draft.json"
+    stale_draft = False
+    if draft_path.exists():
+        try:
+            existing_draft = read_json(draft_path)
+        except StageError:
+            existing_draft = None
+        # Refresh only files that still declare themselves an unconfirmed skeleton, so a
+        # recovered/failed source is reflected without touching a reviewed formal plan.
+        stale_draft = (isinstance(existing_draft, dict) and existing_draft.get("draft") is True
+                       and isinstance(existing_draft.get("scientific_design"), dict)
+                       and existing_draft["scientific_design"].get("status") == "needs_confirmation")
+    if not draft_path.exists() or stale_draft:
+        dump_json(draft_path, make_plan_draft(case_id, profiles))
     canonical = initial_canonical(case_id, code_hash, run_id, revision)
     canonical["data_profile"] = profiles
-    canonical["sources"] = {Path(rel).stem: {"path": rel, **meta} for rel, meta in hashes.items()
-                            if rel not in {"case.json", "task.md"}}
+    canonical["source_status"] = source_status
+    canonical["sources"] = {Path(rel).stem: {"path": rel, **meta,
+                                             "discovery_status": source_status.get(rel, {}).get("status", "not_tabular")}
+                            for rel, meta in hashes.items() if rel not in {"case.json", "task.md"}}
+    canonical["errors"] = discovery_errors.copy()
     canonical["uncertainty"] = [{"stage": "discover", "message": "Analysis plan and stages are not yet complete."}]
+    canonical["uncertainty"].extend({"stage": "discover", "source_path": rel,
+                                     "message": state["error"]["message"]}
+                                    for rel, state in source_status.items() if state["status"] == "failed")
+    if profiles and not discovery["available_sources"]:
+        canonical["status"] = "failed"
     result, unresolved = project_result(canonical, spec, {})
     canonical["quality"] = {"contract_valid": not unresolved, "unresolved_contract_fields": unresolved,
                             "final_semantic_audit": "not_run"}
@@ -467,6 +619,11 @@ def single_statement_sql(query):
 
 
 def validate_plan(plan, case, input_hashes):
+    if plan.get("draft") is True:
+        raise StageError("task_contract_failure", "plan.draft.json is not executable; confirm the scientific design and save a formal plan.json")
+    design = plan.get("scientific_design")
+    if isinstance(design, dict) and design.get("status") != "confirmed":
+        raise StageError("task_contract_failure", "Scientific design remains unconfirmed; the draft cannot bypass task/design review")
     required = ["plan_version", "case_id", "sources", "analyses", "figures"]
     for key in required:
         if key not in plan:
@@ -1086,6 +1243,53 @@ def unsupported(result, reason, descriptive=None):
     return result
 
 
+def ols_design_diagnostics(x, residual, record_ids):
+    """Bounded OLS diagnostics; these never change estimates or delete observations."""
+    n, p = x.shape
+    mse = float(residual @ residual) / (n - p)
+    inverse = np.linalg.inv(x.T @ x)
+    leverage = np.sum((x @ inverse) * x, axis=1)
+    one_minus_h = np.clip(1 - leverage, 1e-12, None)
+    studentized = residual / (math.sqrt(mse) * np.sqrt(one_minus_h))
+    cooks = (residual ** 2 / (p * mse)) * (leverage / one_minus_h ** 2)
+    leverage_limit, cook_limit = 2 * p / n, 4 / n
+    high_leverage = [record_ids[i] for i in np.flatnonzero(leverage > leverage_limit)]
+    influential = [record_ids[i] for i in np.flatnonzero(cooks > cook_limit)]
+    squared = residual ** 2
+    aux_fitted = x @ np.linalg.lstsq(x, squared, rcond=None)[0]
+    aux_centered = squared - np.mean(squared)
+    aux_total = float(aux_centered @ aux_centered)
+    if aux_total > 0:
+        aux_residual = squared - aux_fitted
+        aux_r2 = max(0.0, min(1.0, 1 - float(aux_residual @ aux_residual) / aux_total))
+        lm = float(n * aux_r2)
+        bp = {"test": "Breusch-Pagan auxiliary regression of squared residuals on the declared design",
+              "status": "estimated", "statistic": lm, "df": p - 1,
+              "p_value": float(scipy_stats().chi2.sf(lm, p - 1)), "alpha": 0.05}
+        bp["flagged_at_alpha"] = bool(bp["p_value"] < 0.05)
+    else:
+        bp = {"test": "Breusch-Pagan auxiliary regression of squared residuals on the declared design",
+              "status": "not_estimable", "statistic": None, "df": p - 1, "p_value": None,
+              "flagged_at_alpha": False, "reason": "Squared residuals have zero variance."}
+    bp["limitation"] = "A diagnostic flag does not select another model; conventional OLS coefficient SE/CI assume homoskedastic independent errors."
+    dw = float(np.sum(np.diff(residual) ** 2) / np.sum(residual ** 2)) if n > 1 else None
+    return bp, {
+        "leverage_threshold": leverage_limit, "cooks_distance_threshold": cook_limit,
+        "high_leverage_record_ids": high_leverage, "influential_record_ids": influential,
+        "high_leverage_count": len(high_leverage), "influential_count": len(influential),
+        "max_leverage": float(np.max(leverage)),
+        "max_leverage_record_id": record_ids[int(np.argmax(leverage))],
+        "max_cooks_distance": float(np.max(cooks)),
+        "max_cooks_distance_record_id": record_ids[int(np.argmax(cooks))],
+        "max_abs_studentized_residual": float(np.max(np.abs(studentized))),
+        "limitation": "Screening only; flagged observations remain in the fit and require substantive review, not automatic deletion."
+    }, {
+        "design": "independent",
+        "durbin_watson_in_record_order": dw,
+        "limitation": "No statistic proves independence. Conventional OLS SE/CI require independent errors; Durbin-Watson is descriptive for meaningful record order and does not diagnose clustering or repeated measures."
+    }
+
+
 def run_one_analysis(spec, records, excluded_count):
     kind = spec["kind"]
     result = common_analysis(spec, records, excluded_count)
@@ -1204,7 +1408,10 @@ def run_one_analysis(spec, records, excluded_count):
             pairs.append((float(x), float(y)))
             ids.append(rec["record_id"])
         n = len(pairs)
-        result.update({"n": n, "missing": missing, "record_ids": ids, "x": xcol, "y": ycol})
+        result.update({"n": n, "missing": missing, "record_ids": ids, "x": xcol, "y": ycol,
+                       "design": spec.get("design", "independent")})
+        if spec.get("design", "independent") != "independent":
+            return unsupported(result, "Only independent sampling units are analysed; paired, repeated, or clustered correlation was not analysed.", {"complete_pairs": n})
         if n < 3:
             return unsupported(result, "Correlation requires at least three complete pairs; available pairs are reported.", {"complete_pairs": n})
         x, y = np.array([p[0] for p in pairs]), np.array([p[1] for p in pairs])
@@ -1245,7 +1452,10 @@ def run_one_analysis(spec, records, excluded_count):
             except (TypeError, ValueError) as exc:
                 return unsupported(result, f"Categorical predictors require prior explicit encoding; failure at {rec['record_id']}")
         n = len(selected)
-        result.update({"n": n, "missing": missing, "record_ids": ids, "outcome": outcome, "predictors": predictors})
+        result.update({"n": n, "missing": missing, "record_ids": ids, "outcome": outcome, "predictors": predictors,
+                       "design": spec.get("design", "independent")})
+        if spec.get("design", "independent") != "independent":
+            return unsupported(result, "OLS here supports independent sampling units only; paired, repeated, or clustered error structures require a design-appropriate analysis not implemented in this Skill.")
         p = len(predictors) + 1
         if n <= p:
             return unsupported(result, f"OLS needs n>{p} including intercept; observed n={n}")
@@ -1272,6 +1482,7 @@ def run_one_analysis(spec, records, excluded_count):
         centered = y - np.mean(y)
         sst = float(centered @ centered)
         r2 = 1 - sse / sst if sst > 0 else None
+        heteroskedasticity, influence, independence = ols_design_diagnostics(x, residual, ids)
         result.update({"method": "Ordinary least squares with intercept; complete-case rows", "df_residual": df,
                        "coefficients": coefficients, "r_squared": r2,
                        "adjusted_r_squared": 1 - (1 - r2) * (n - 1) / df if r2 is not None else None,
@@ -1279,7 +1490,14 @@ def run_one_analysis(spec, records, excluded_count):
                        "ci95": {"coefficients": "two-sided Student-t intervals"},
                        "assumptions": {"design_rank": int(np.linalg.matrix_rank(x)),
                                        "condition_number": float(np.linalg.cond(x)),
-                                       "residual_mean": float(np.mean(residual))}})
+                                       "residual_mean": float(np.mean(residual)),
+                                       "heteroskedasticity": heteroskedasticity,
+                                       "influence": influence,
+                                       "independence": independence}})
+        if heteroskedasticity.get("flagged_at_alpha"):
+            result["uncertainty"].append("Breusch-Pagan diagnostic is below alpha=0.05; conventional homoskedastic OLS SE/CI may be misleading. No automatic model switch or robust-SE substitution was performed.")
+        if influence["influential_count"]:
+            result["uncertainty"].append(f"Cook's-distance screening flagged {influence['influential_count']} observation(s); they remain in the fit and require substantive review.")
         return result
     return unsupported(result, f"Unsupported analysis kind: {kind}")
 
@@ -1534,6 +1752,16 @@ def render_report(canonical, case, task_text):
                 lines.extend(["", "| Term | Estimate | SE | t | p | 95% CI |", "|---|---:|---:|---:|---:|---|"])
                 for term, c in a["coefficients"].items():
                     lines.append(f"| {term} | {fmt(c['estimate'])} | {fmt(c['se'])} | {fmt(c['t'])} | {fmt(c['p_value'])} | {fmt(c['ci95'])} |")
+                assumptions = a.get("assumptions", {})
+                bp = assumptions.get("heteroskedasticity")
+                if bp:
+                    lines.append(f"Breusch-Pagan diagnostic: status={bp['status']}; LM={fmt(bp.get('statistic'))}; df={bp.get('df')}; p={fmt(bp.get('p_value'))}. This is a limitation check, not an automatic model switch.")
+                influence = assumptions.get("influence")
+                if influence:
+                    lines.append(f"Influence screening: high-leverage n={influence['high_leverage_count']}; Cook's-distance flagged n={influence['influential_count']}; maximum Cook's D={fmt(influence['max_cooks_distance'])}. All observations remain in the fit.")
+                independence = assumptions.get("independence")
+                if independence:
+                    lines.append(f"Independence limitation: Durbin-Watson in record order={fmt(independence.get('durbin_watson_in_record_order'))}; this does not establish independent errors or diagnose clustering/repeated measures.")
             for note in a.get("uncertainty", []):
                 lines.append(f"- Limitation: {note}")
             lines.append("")
@@ -1703,7 +1931,10 @@ def copy_stage_outputs(stage, result, ctx, output):
 def compose_canonical(ctx, status=None):
     manifest, plan = ctx["manifest"], ctx["plan"]
     canonical = initial_canonical(manifest["case_id"], manifest["code_sha256"], manifest["run_id"], manifest["revision"])
-    canonical["data_profile"] = read_json(Path(manifest["work_root"]) / "discovery.json")["profiles"]
+    discovery = read_json(Path(manifest["work_root"]) / "discovery.json")
+    canonical["data_profile"] = discovery["profiles"]
+    canonical["source_status"] = discovery.get("source_status", {})
+    canonical["errors"].extend(discovery.get("errors", []))
     canonical["task_responses"] = {}
     for response in plan.get("task_responses", []):
         canonical["task_responses"][response["response_id"]] = {
@@ -1936,7 +2167,9 @@ def audit_current(input_root, work, output, plan, case, manifest, canonical):
         expected, unresolved = project_result(canonical, spec, plan.get("output_mapping", {}))
         checks["closed_keys"] = set(result) == set(spec) | {"case_id"}
         checks["projection_exact"] = result == expected
-        checks["required_fields"] = not validate_result_types(result, spec, final=canonical["status"] in {"success", "partial"})
+        contract_problems = validate_result_types(result, spec, final=canonical["status"] in {"success", "partial"})
+        checks["required_fields"] = not contract_problems
+        checks["contract_problem_details"] = contract_problems
         if unresolved:
             problems.append(f"Unresolved contract fields: {unresolved}")
         for key, ok in (("closed_keys", checks["closed_keys"]), ("projection_exact", checks["projection_exact"]),
@@ -2033,7 +2266,10 @@ def main(argv=None):
             value = discover(args)
             print(json.dumps({"status": "discovered", "case_id": value["case_id"],
                               "contract_fields": list(value["contract_fields"]),
-                              "profiled_inputs": list(value["profiles"])}, ensure_ascii=False))
+                              "profiled_inputs": list(value["profiles"]),
+                              "available_sources": value.get("available_sources", []),
+                              "failed_sources": value.get("failed_sources", []),
+                              "plan_draft": "plan.draft.json"}, ensure_ascii=False))
             return 0
         if args.command in {"run", "resume"}:
             code, value = run_pipeline(args)

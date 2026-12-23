@@ -12,10 +12,11 @@ Agent 先运行 `discover` 读取真实 `/input/case.json`、`task.md`、输入�
 
 - CSV/TSV、XLSX/XLS、JSON records 和只读有界 SQLite 查询；记录 SQL、输入哈希、键基数、匹配/未匹配和 fan-out 决策。
 - 显式单位换算、缺失/重复/范围/样本纳入规则及行级 ledger；默认不把缺失当 0、不均值填补、不按统计离群自动删行。
-- 描述统计、独立组比较、相关和数值 OLS；按可估计性报告效应量与区间，不支持的设计或不可定义统计量保留描述结果并说明原因。
+- 描述统计、独立组比较、相关和数值 OLS；按可估计性报告效应量与区间，不支持的设计（配对/重复测量/聚类用于组比较、相关或回归）或不可定义统计量保留描述结果并说明原因。
 - 从同一清洗表生成 PNG、可编辑 SVG 和精确 plot-data CSV；图元数据记录单位、聚合和误差定义。
 - manifest 绑定代码、计划、输入、依赖和阶段输出哈希。只有完全匹配且缓存有效的自身产物才可复用；某阶段重建会失效全部下游。
-- 动态投影实际 `output_contract`，保留精确 `case_id`、sources、uncertainty 和 change_records，不添加任意键。
+- 动态投影实际 `output_contract`，保留精确 `case_id`、sources、uncertainty 和 change_records，不添加任意键；required 递归校验保留对象自身的 `required` 列表，并拒绝遗漏未在 `properties` 声明的 required 键。
+- discovery 逐源隔离降级，并按当前可用源刷新仍处于未确认状态的 `plan.draft.json`；正式确认的 plan 不被改写。
 - 请求 DOCX 时使用显式 Office Open XML 导出，并生成真实 PDF/首幅 PNG 预览；转换失败保留核心统计和报告，诚实标为 partial。
 
 调用、schema、依赖、统计定义、恢复语义和最小合成示例见 `SKILL.md`、`references/`、`schemas/` 与 `examples/minimal-synthetic/`。
