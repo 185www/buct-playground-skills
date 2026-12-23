@@ -476,7 +476,7 @@ def mann_whitney(comparison: Iterable[float], reference: Iterable[float], alpha:
 
 
 def kruskal_independent(groups: list[Iterable[float]], labels: list[str], alpha: float = 0.05,
-                        seed: int = 20250308, bootstrap: int = 500) -> dict[str, Any]:
+                        seed: int = 20250308, bootstrap: int = 500, unit: str | None = None) -> dict[str, Any]:
     arrays = [np.asarray(list(group), dtype=float) for group in groups]
     arrays = [array[np.isfinite(array)] for array in arrays]
     result: dict[str, Any] = {"method": "kruskal_wallis", "status": "success", "issues": [], "labels": labels,
@@ -505,8 +505,24 @@ def kruskal_independent(groups: list[Iterable[float]], labels: list[str], alpha:
                             "ci": interval, "bootstrap_replicates": len(boot), "seed": seed}]
     comparisons = []
     for i, j in combinations(range(k), 2):
-        item = mann_whitney(arrays[j], arrays[i], alpha=alpha, seed=seed+i*101+j, bootstrap=0)
-        item["direction"] = {"contrast": f"{labels[j]} - {labels[i]}"}
+        rank_item = mann_whitney(arrays[j], arrays[i], alpha=alpha, seed=seed+i*101+j, bootstrap=0)
+        scale_item = welch_two_sample(arrays[j], arrays[i], labels[j], labels[i], alpha=alpha, unit=unit)
+        # Holm below applies only to the Mann–Whitney rank test. Raw-scale
+        # Welch CIs and pooled-SD Hedges g are distinct auxiliary estimands;
+        # their intervals are not presented as rank-test inversion intervals.
+        item = dict(scale_item)
+        item["method"] = "kruskal_pairwise_mann_whitney"
+        item["test"] = dict(rank_item["test"])
+        item["test"]["estimand"] = "Mann–Whitney rank/stochastic-ordering contrast; not a test that the raw mean difference is zero"
+        item["estimates"] = list(scale_item.get("estimates", [])) + list(rank_item.get("estimates", []))
+        for estimate in item["estimates"]:
+            if estimate.get("name") in {"mean_difference", "hedges_g"}:
+                estimate["inference_scope"] = "Raw mean-scale auxiliary estimate; unadjusted Welch/normal-approximation CI, not a Mann–Whitney or Holm-adjusted interval"
+            else:
+                estimate["inference_scope"] = "Rank-scale descriptive estimate; pairwise Holm applies only to the Mann–Whitney p-value"
+        item["issues"] = list(scale_item.get("issues", [])) + list(rank_item.get("issues", []))
+        if scale_item.get("status") != "success" or rank_item.get("status") != "success":
+            item["status"] = "needs_review"
         comparisons.append({"comparison": f"{labels[j]} - {labels[i]}", "result": item})
     raw_p_values = [c["result"].get("test", {}).get("p_value") for c in comparisons]
     family_error = any(p is None or not math.isfinite(float(p)) for p in raw_p_values)
@@ -517,10 +533,15 @@ def kruskal_independent(groups: list[Iterable[float]], labels: list[str], alpha:
                                                    "error": "Pairwise family incomplete" if family_error else None}
     result["comparisons"] = comparisons
     result["multiplicity"] = {"family": "kruskal_wallis:all_pairwise", "method": "Holm", "m": len(comparisons),
-                              "error": "Pairwise family incomplete; no reduced-denominator adjustment" if family_error else None}
+                              "error": "Pairwise family incomplete; no reduced-denominator adjustment" if family_error else None,
+                              "scope": "Mann–Whitney rank-test p-values only",
+                              "ci_note": "Raw mean-difference and Hedges-g intervals are separate unadjusted auxiliary estimates; neither is a Holm-adjusted or rank-test inversion interval."}
     if family_error:
         result["status"] = "needs_review"
         result.setdefault("issues", []).append("At least one pairwise test failed; Holm was not applied to a silently reduced family")
+    if any(item["result"].get("status") != "success" for item in comparisons):
+        result["status"] = "needs_review"
+        result.setdefault("issues", []).append("At least one pairwise rank or raw-mean-scale estimate is incomplete; no complete status is claimed")
     return result
 
 
@@ -607,6 +628,12 @@ def fisher_binary(table: list[list[int]], group_labels: list[str], outcome_label
         result["status"] = "needs_review"
         result["issues"].append("Both groups need at least one observation")
         return result
+    if np.any(array.sum(axis=0) == 0):
+        result["status"] = "needs_review"
+        result["issues"].append("A zero outcome margin makes the 2×2 association/relative-effect estimand degenerate; no exact p-value or OR is fabricated")
+        result["test"] = {"statistic_name": "Fisher sample odds ratio (comparison/reference)", "statistic": None,
+                          "p_value": None, "alternative": alternative, "alpha": alpha}
+        return result
     # Reverse rows and columns so SciPy's a*d/(b*c) is the event odds ratio
     # for comparison/reference, matching the declared direction.
     odds, p_value = stats.fisher_exact(array[::-1, ::-1], alternative=alternative)
@@ -649,6 +676,12 @@ def chi_square_independence(table: list[list[int]], alpha: float = 0.05, seed: i
     if array.ndim != 2 or min(array.shape) < 2 or np.any(array < 0) or array.sum() == 0:
         result["status"] = "needs_review"
         result["issues"].append("A nonempty nonnegative two-dimensional contingency table is required")
+        return result
+    if np.any(array.sum(axis=0) == 0) or np.any(array.sum(axis=1) == 0):
+        result["status"] = "needs_review"
+        result["issues"].append("Chi-square independence is undefined for a zero row or column margin; registered levels are retained in the table and no exact RxC result is substituted")
+        result["test"] = {"statistic_name": "Pearson chi-square", "statistic": None, "df": None,
+                          "p_value": None, "alpha": alpha}
         return result
     test = stats.chi2_contingency(array, correction=False)
     expected = np.asarray(test.expected_freq)

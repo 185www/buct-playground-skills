@@ -1,6 +1,20 @@
 # analysis-plan.json 与动态合同
 
-## 1. 顶层结构
+## 1. 单一入口与回退
+
+显式计划及可选上下文文件准备好后，一次执行：
+
+```bash
+python3 "$S/scripts/stat_workflow.py" analyze \
+  --input /input --work /app/work --output /app/output \
+  --plan /app/work/analysis-plan.json \
+  --narrative /app/work/narrative.json \
+  --contract-values /app/work/contract-values.json
+```
+
+无可选文件时省略相应参数。`analyze` 只编排现有 `inspect/run/finalize/validate`，保留各阶段失败状态，不代替 Agent 形成研究设计。原四个子命令仍可用于诊断和回退。
+
+## 2. 顶层结构
 
 ```json
 {
@@ -14,19 +28,19 @@
 
 - `seed`：所有 bootstrap 和图形抽样的默认随机种子。
 - `max_rows`：SQLite 有界读取，1–100000；达到上限后若仍有行，结果为 `needs_review`，不能静默分析截断样本。
-- `decision_table`：供审阅的设计清单，不触发计算。
+- `decision_table`：可选的审阅设计清单，不触发计算。缺省时仅从 `analyses` 已登记字段确定性派生；`question/design/observation_unit/outcome_type` 等缺失语义保留为 `null` 并按既有规则失败或降级，不自动猜测独立单位、配对关系、研究问题或因果设计。显式提供时原样保留。派生表写入开放结果的 `decision_table` 和运行状态；输出中的 `analysis-plan.json` 仍是原始计划快照，不回填派生字段。
 - `analyses`：唯一数值计算入口，`analysis_id` 必须非空且唯一。
 - `families`：跨主要结局的 Holm/BH 校正定义。
 
-## 2. 每个 analysis 的字段
+## 3. 每个 analysis 的字段
 
 | 字段 | 必需性 | 含义 |
 |---|---|---|
 | `analysis_id` | 必需 | 稳定 ID，用于结果、行级记录、图形和 family |
 | `dataset` | 必需 | 相对 `/input` 的真实 CSV/TSV/XLS(X)/parquet/SQLite 路径；拒绝逃逸路径 |
-| `question` | 应当 | 工作单中的分析问题，不是根据列名生成的问题 |
+| `question` | 推断必需 | 工作单中的分析问题，不是根据列名生成的问题；缺失为 `needs_review` |
 | `design` | 必需 | `independent`、`paired`、`one_sample`、`correlation`、`descriptive`；不支持的设计也应如实登记 |
-| `method` | 必需 | `auto`、`welch`、`paired_t`、`one_sample_t`、`anova`、`kruskal`、`mann_whitney`、`wilcoxon`、`fisher`、`chi_square`、`pearson`、`spearman`、`descriptive` |
+| `method` | 必需 | `auto`、`welch`（仅独立两组）、`paired_t`、`one_sample_t`、`anova`、`kruskal`、`mann_whitney`、`wilcoxon`、`fisher`、`chi_square`、`pearson`、`spearman`、`descriptive`；三组及以上不能用显式 `welch`，由 `auto` 在方差比 >4 或零方差无法加权时选择 Welch ANOVA |
 | `outcome` | 通常必需 | 结果变量列名 |
 | `outcome_type` | 通常必需 | `continuous`、`binary`、`categorical` |
 | `observation_unit` | 推断必需 | 数据字典支持的实验/观测单位；缺失会触发 `needs_review` |
@@ -75,7 +89,7 @@ SQL 示例：
 }
 ```
 
-## 3. 多重比较 family
+## 4. 多重比较 family
 
 ```json
 {
@@ -86,9 +100,9 @@ SQL 示例：
 }
 ```
 
-family 应先由工作单中的主要问题/结局界定，成员必须存在、唯一、属于主要分析且不能重叠进入多个顶层 family。方法只允许 `holm` 或 `bh`。所有成员都必须有有限原始 $p$ 值；校验失败时不以较少成员作分母，并将 `workflow_errors` 保留到最终状态。多组两两比较由脚本自动建立对应 family，不应再与主要结局 family 混为一个分母。
+family 应先由工作单中的主要问题/结局界定，成员必须存在、唯一、属于主要分析且不能重叠进入多个顶层 family。方法只允许 `holm` 或 `bh`。所有成员都必须有有限原始 $p$ 值；校验失败时不以较少成员作分母，并将 `workflow_errors` 保留到最终状态。多组两两比较由脚本自动建立对应 family，不应再与主要结局 family 混为一个分母。应用跨结局调整后，复现信息保存沿用当前状态，避免较早 `result-state` 覆盖调整；审计按输出计划中的 family 逐项检查调整值与记录是否实际持久化。
 
-## 4. narrative.json 与 contract-values.json
+## 5. narrative.json 与 contract-values.json
 
 `narrative.json` 用于补充上下文，不能覆盖数值：
 
@@ -111,9 +125,9 @@ family 应先由工作单中的主要问题/结局界定，成员必须存在、
 
 未解析字段和校验错误记录于 `contract-validation.json`；若合同为开放或显式允许，也分别投影到 `contract_missing_fields` 与 `contract_validation_errors`。不得以 0、空泛“正常”或虚构结果填满后声明 `complete`，也不能通过从闭合 `result.json` 删除诊断键来隐藏错误。
 
-## 5. 正式输出
+## 6. 正式输出
 
-- `result.json`：动态合同字段；开放合同另保留 `case_id/status/sources/uncertainty/change_records` 等标准字段，闭合合同不增加未声明键。
+- `result.json`：动态合同字段；开放合同另保留 `case_id/status/sources/uncertainty/change_records` 等标准字段，闭合合同不增加未声明键。多组 Welch ANOVA 的总体效应 CI 当前不提供，其分析保持 `needs_review`；不要为使其 `complete` 而改写状态或填入普通 ANOVA 区间（依据见 [`METHODS.md`](METHODS.md) 第 6 节）。
 - `contract-validation.json`：独立的必需字段、类型、额外键和最终状态诊断，即使闭合合同不允许诊断键也可审查。
 - `analysis-results.json`（完成 `run` 后）、`report.md`、`quality-report.json`。
 - `inclusion-records.csv`、`outlier-records.csv`（有记录时）。

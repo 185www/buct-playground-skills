@@ -2,13 +2,13 @@
 
 ## 1. 设计先于计算
 
-正式分析由实际 `case.json`、`task.md`、数据字典和字段约束决定。UCI 数据集名称、列名和文件后缀不能替代研究设计。Agent 必须先填写 decision table：分析问题、结果变量、观测单位、设计、分组/配对结构、对照方向、方法、效应量、区间及多重比较 family。脚本执行显式 plan，不搜索“最显著”的方法。
+正式分析由实际 `case.json`、`task.md`、数据字典和字段约束决定。UCI 数据集名称、列名和文件后缀不能替代研究设计。Agent 必须先确定 decision table 的科学内容：分析问题、结果变量、观测单位、设计、分组/配对结构、对照方向、方法、效应量、区间及多重比较 family。可显式填写 `decision_table`，也可由 `analyze` 仅从 `analyses` 的已登记字段确定性派生；缺省派生不会猜测缺失语义，也不会回填原始 plan 工件。脚本执行显式 plan，不搜索“最显著”的方法。
 
 | 问题与设计 | 可用方法 | 主要估计与区间 | 效应量与区间 | 限制 |
 |---|---|---|---|---|
 | 单组连续结局，与固定值比较 | `one_sample_t` | 均值−零值，Student t CI | 单样本 Cohen d，正态近似 CI | 零方差或 $n<2$ 为 `needs_review` |
 | 独立两组连续结局 | `auto`/`welch`；`mann_whitney` 为明确注册的秩分析 | Welch 均值差及 Welch–Satterthwaite CI；秩分析另给 HL 位移 | Hedges g 及正态近似 CI；秩双列相关及分层 bootstrap CI | Welch 是常规主框架；不因 Shapiro 或 Levene 的单个 $p$ 值机械切换 |
-| 独立至少三组连续结局 | `auto`、`anova`、`welch`、`kruskal` | 各组描述与 Welch 两两均值差 CI | 普通 ANOVA 的 $\eta^2$（非中心 F CI）和 $\omega^2$；Kruskal 的 $\epsilon^2$（bootstrap CI） | 两两检验使用 Holm；两两 CI 明确标为未校正区间。Welch ANOVA 的 $\eta^2$ 仅作非加权描述分解，未验证的总体 CI 不可用并使主分析降为 `needs_review` |
+| 独立至少三组连续结局 | `auto`、`anova`、`kruskal`（显式 `welch` 仅用于独立两组；`auto` 在方差比 >4 时选择 Welch ANOVA） | 各组描述与 Welch 两两均值差 CI；Kruskal 另列秩对比 | 普通 ANOVA 的 $\eta^2$（非中心 F CI）和 $\omega^2$；Kruskal 的 $\epsilon^2$（bootstrap CI）、两两 Hedges g 与秩效应 | 两两检验使用 Holm；两两 CI 明确标为未校正区间。Kruskal 的 Holm 仅属 Mann–Whitney 秩检验，均值尺度区间是另一 estimand。Welch ANOVA 的 $\eta^2$ 仅作非加权描述分解，未验证的总体 CI 不可用并使主分析降为 `needs_review` |
 | 配对两组连续结局 | `paired_t`；`wilcoxon` | 配对差均值及 t CI；配对差中位数及配对行 bootstrap CI | Cohen $d_z$；匹配秩双列相关及 bootstrap CI | 必须有 `pair_id` 和每个 ID 的两个条件；不完整/重复对排除并列明 |
 | 独立两组二分类结局 | `fisher` | 风险差及 Newcombe hybrid-score CI；各组风险 Wilson CI | 风险比；事件 odds ratio 及 Woolf CI | 方向为比较组−参照组、比较组/参照组；零格不静默加 0.5 |
 | 独立多行多列分类结局 | `chi_square` | 各类别计数/比例 | Cramer's V 及行条件多项 bootstrap CI | 最小期望数 <1 或超过 20% 期望数 <5 时为 `needs_review`，不冒充精确 $R\times C$ 检验 |
@@ -36,9 +36,9 @@ $$
 
 ### 2.2 多组与多重比较
 
-普通单因素 ANOVA 报告平方和分解、F、自由度、$\eta^2$ 和 $\omega^2$；$\eta^2$ CI 由非中心 F 参数反演并标记方法。Welch ANOVA 使用组方差倒数权重及修正分母自由度。`auto` 在至少三组时依据预设的方差比规则选择 Welch 或普通 ANOVA；正态性和 Brown–Forsythe/Levene 诊断单独报告，不以其 $p<0.05$ 作为唯一切换条件。
+普通单因素 ANOVA 报告平方和分解、F、自由度、$\eta^2$ 和 $\omega^2$；$\eta^2$ CI 由非中心 F 参数反演并标记方法。Welch ANOVA 使用组方差倒数权重及修正分母自由度；其总体效应区间当前不提供，分布与假设详见第 6 节。`auto` 在至少三组时依据预设的方差比规则选择 Welch 或普通 ANOVA；正态性和 Brown–Forsythe/Levene 诊断单独报告，不以其 $p<0.05$ 作为唯一切换条件。
 
-Kruskal–Wallis 和 Mann–Whitney 的 bootstrap 只重抽样观测，不重抽样检验选择。所有多组两两 $p$ 值在同一个预先界定的 family 内使用 Holm；任一嵌套检验失败或原始 $p$ 不可用时，整族不校正、父分析降为 `needs_review`，不以较小分母继续。跨主要结局的 family 在 plan 的 `families` 中显式列出，可选 Holm 或 BH。原始 $p$、校正 $p$、family、方法和 $m$ 同时保存。事后区间标为未校正估计区间，不声称与 Holm 同时覆盖等价。
+Kruskal–Wallis 和 Mann–Whitney 的 bootstrap 只重抽样观测，不重抽样检验选择。所有多组两两 $p$ 值在同一个预先界定的 family 内使用 Holm；任一嵌套检验失败或原始 $p$ 不可用时，整族不校正、父分析降为 `needs_review`，不以较小分母继续。Kruskal 的两两 Mann–Whitney/Holm 属秩或随机排序对比，不默认解释为均值或中位数差检验；同方向另交付的 Welch 均值差 CI 与 pooled-SD Hedges g 是原尺度辅助估计，区间为未校正区间，不与秩 $p$ 强行要求跨零一致。跨主要结局的 family 在 plan 的 `families` 中显式列出，可选 Holm 或 BH。原始 $p$、校正 $p$、family、方法和 $m$ 同时保存。复现信息保存必须沿用已经应用 family 的内存状态，不能从较早磁盘快照覆盖调整结果；`validate` 还以已保存 plan 为独立登记来源，检查每个成员的校正 $p$ 和 `multiplicity` 记录。事后区间标为未校正估计区间，不声称与 Holm 同时覆盖等价。
 
 ### 2.3 分类与相关
 
@@ -66,3 +66,15 @@ Pearson $r$ 使用 Fisher z 区间；斜率只描述线性关联。Spearman 的 
 必需：Python 3.10+、NumPy、pandas、SciPy。Matplotlib 用于真实 PNG 图形；openpyxl 用于 `.xlsx`；xlrd 用于旧 `.xls`；parquet 引擎用于 `.parquet`。SQLite 使用 Python 标准库。statsmodels 不是运行依赖，只在开发测试中作独立 oracle。
 
 可选读取依赖缺失时，该输入/分析标记失败并保留原因，不换成错误近似。Matplotlib 不可用时保留数值结果，但图形失败使相关成功项降为 `needs_review`。不把包未安装、数据库损坏或空查询写成科学“无效应”。
+
+## 6. Welch 多组总体效应区间：当前不提供
+
+Welch ANOVA 报告 Welch $F$、$\mathrm{df}_1$、$\mathrm{df}_2$ 与 $p$。非加权描述性 $\eta^2=SSB/(SSB+SSW)$ 仅作分解，不是 Welch 模型的非中心参数；普通 ANOVA 的非中心 F 反演区间依赖独立同分布、等方差正态模型，不能复用到 Welch。以其为主要总体效应时必须保持 `needs_review`。
+
+R3 重新做了独立覆盖模拟（脚本在测试目录 `p3-tests/welch_ci_coverage.py`，不随 Skill 交付；每场景 600 次重复、$\alpha=0.05$、seed `20261223`），预定保留标准为每个主要场景覆盖率 0.90–0.98 且交付率至少 0.99。结果：
+
+- R2 的百分位 bootstrap（未加权固定比例混合 $\eta^2$）在 5 个主要场景覆盖率 0.685–0.897，均未通过（R2 早前 400 次重复结果为 0.60–0.85，方向一致）。
+- 偏差校正百分位/BCa、解析 delta 与 logit 区间等候选在重尾 $t_3$ 小样本（$n=12$/组）只有约 0.76–0.80（不平衡 $t_3$ 部分候选到 0.92），且至少一个主要场景低于 0.90。
+- 以 Welch 非中心参数定义的设计相关 $\eta^2_W=\lambda/(\lambda+N)$ 并用非中心 F 反演，在平衡/不平衡正态主要场景覆盖率 0.950–0.962、配对 0.960、不平衡 $t_3$ 0.947，但在平衡重尾 $t_3$ 场景为 0.828，低于预定下限；且它属于不同 estimand，不能贴到描述性 $\eta^2$ 上。
+
+因此当前版本不输出 Welch 多组总体效应 CI，不把 `needs_review` 改成 `complete`；报告时以各组描述、Welch $F$/$\mathrm{df}$/$p$ 和两两原尺度均值差未校正 CI 为主，并明确这些两两区间不是总体效应区间。该有限模拟只覆盖上述场景，不证明普遍覆盖率。若将来数据有独立证据支持正态/温和异方差并接受设计相关 $\eta^2_W$，需重新运行覆盖模拟后再实现，不得用未验证区间声称覆盖。

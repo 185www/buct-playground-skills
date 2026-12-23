@@ -2,10 +2,14 @@
 """Inspect, analyze, finalize, and audit design-aware statistical deliverables.
 
 Runtime contract:
+  analyze  --input /input --work /app/work --output /app/output --plan /app/work/analysis-plan.json [--narrative ...] [--contract-values ...]
   inspect  --input /input --work /app/work --output /app/output
   run      --input /input --work /app/work --output /app/output --plan /app/work/analysis-plan.json
   finalize --input /input --work /app/work --output /app/output [--narrative ...] [--contract-values ...]
   validate --input /input --output /app/output
+
+analyze is the single-entry wrapper for inspect/run/finalize/validate; the four
+stage commands remain available for diagnosis and fallback.
 
 Only the Agent writes the design plan and contextual narrative. All numerical
 fields are written by statcore.py, never transcribed into narrative by hand.
@@ -304,6 +308,20 @@ def normalize_name(name: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
+def declared_contract_properties(spec: Any) -> dict[str, Any]:
+    if not isinstance(spec, dict):
+        return {}
+    if isinstance(spec.get("properties"), dict):
+        return spec["properties"]
+    fields = spec.get("fields")
+    if isinstance(fields, dict):
+        return fields
+    if isinstance(fields, list):
+        return {str(name): {} for name in fields}
+    schema_keys = {"type", "description", "required", "items", "default", "enum", "title", "examples", "additionalProperties"}
+    return spec if not (set(spec) & schema_keys) else {}
+
+
 def deep_get(mapping: Any, dotted: str) -> Any:
     current = mapping
     for part in dotted.split("."):
@@ -502,7 +520,7 @@ def nested_inference_issue(item: dict[str, Any]) -> bool:
         nested = comparison.get("result", {})
         if nested.get("status") != "success" or nested.get("test", {}).get("p_value") is None:
             return True
-        if nested.get("method") == "welch_two_sample_t" and primary_ci_missing(nested):
+        if nested.get("estimates") and primary_ci_missing(nested):
             return True
     return False
 
@@ -521,6 +539,16 @@ def aggregate_status(state: dict[str, Any], missing_contract: list[str]) -> str:
     if any(status in {"failed", "needs_review", "unsupported", "empty_result"} for status in statuses) or missing_contract:
         return "needs_review"
     if any(primary_ci_missing(item) or nested_inference_issue(item) for item in results):
+        return "needs_review"
+    narrative = state.get("narrative", {})
+    narrative_texts = [narrative.get("case_summary")]
+    for entry in narrative.get("analyses", {}).values():
+        if isinstance(entry, dict):
+            narrative_texts.extend([entry.get("practical_interpretation"), entry.get("causal_scope")])
+            narrative_texts.extend(entry.get("limitations", []))
+    if any(affirmative_interpretation_errors(text, "narrative") for text in narrative_texts):
+        return "needs_review"
+    if any(affirmative_interpretation_errors(item.get("interpretation"), "interpretation") for item in results):
         return "needs_review"
     return "complete"
 
@@ -640,10 +668,11 @@ def project_result(input_root: Path, work_root: Path, output_root: Path, state: 
     payload["contract_missing_fields"] = []
     payload["contract_validation_errors"] = []
     contract = case.get("output_contract", {}) if case else {}
+    contract_values = sanitize_contract_values(state.get("contract_values", {}))
     missing: list[str] = []
-    custom = materialize_contract(contract, "output_contract", payload, state.get("contract_values", {}), missing) if contract else {}
+    custom = materialize_contract(contract, "output_contract", payload, contract_values, missing) if contract else {}
     closed = isinstance(contract, dict) and contract.get("additionalProperties") is False
-    properties = contract.get("properties", {}) if isinstance(contract, dict) else {}
+    properties = declared_contract_properties(contract)
 
     def allowed(name: str) -> bool:
         return not closed or name in properties
@@ -858,7 +887,8 @@ def write_reproduce_script(output_root: Path, language: str = "zh", include_narr
 
 
 def save_reproducibility(work_root: Path, output_root: Path, input_root: Path,
-                         plan: dict[str, Any] | None, seed: int) -> None:
+                         plan: dict[str, Any] | None, seed: int,
+                         state: dict[str, Any] | None = None) -> None:
     repro = {"software_versions": versions(), "random_seed": seed,
              "workflow_script_sha256": sha256_file(Path(__file__).resolve()),
              "statcore_script_sha256": sha256_file(Path(core.__file__).resolve()),
@@ -869,7 +899,11 @@ def save_reproducibility(work_root: Path, output_root: Path, input_root: Path,
     if plan is not None:
         write_json(output_root / "analysis-plan.json", plan)
         write_reproduce_script(output_root)
-    state = read_json(work_root / "result-state.json", {})
+    # During run, the in-memory state may already contain family adjustments
+    # that the last per-analysis projection has not persisted. Never replace it
+    # with an older disk snapshot.
+    if state is None:
+        state = read_json(work_root / "result-state.json", {})
     state["reproducibility"] = repro
     write_json(work_root / "result-state.json", state)
 
@@ -1338,7 +1372,15 @@ def execute_analysis(input_root: Path, spec: dict[str, Any], max_rows: int, seed
             unregistered = sorted(set(table_frame["_outcome"]) - set(outcome_order))
             if unregistered:
                 raise ValueError(f"Unregistered categorical outcome levels would be silently omitted: {unregistered}; revise outcome_order or explicitly redefine the analysis population")
-        if method in {"auto", "fisher"}:
+        # Auto is shape-routed only after the registered scientific levels are
+        # known.  Explicit Fisher remains strict; explicit chi_square keeps its
+        # original behaviour.  No observed R×C table is replaced by an exact
+        # test that statcore does not implement.
+        categories = outcome_order or sorted(table_frame["_outcome"].unique().tolist())
+        selected_categorical = method
+        if method == "auto":
+            selected_categorical = "fisher" if len(group_order) == 2 and len(categories) == 2 else "chi_square"
+        if selected_categorical == "fisher":
             if len(group_order) != 2 or len(outcome_order) != 2:
                 raise ValueError("Fisher 2×2 requires two group_order and two outcome_order levels (non-event, event)")
             table = []
@@ -1346,14 +1388,15 @@ def execute_analysis(input_root: Path, spec: dict[str, Any], max_rows: int, seed
                 part = table_frame[table_frame["_group"] == level]
                 table.append([int((part["_outcome"] == category).sum()) for category in outcome_order])
             result = dict(base, **core.fisher_binary(table, group_order, outcome_order, alpha=alpha, alternative=alternative))
-        elif method == "chi_square":
-            categories = outcome_order or sorted(table_frame["_outcome"].unique().tolist())
+        elif selected_categorical == "chi_square":
             table = []
             for level in group_order:
                 part = table_frame[table_frame["_group"] == level]
                 table.append([int((part["_outcome"] == category).sum()) for category in categories])
             result = dict(base, **core.chi_square_independence(table, alpha=alpha, seed=local_seed, bootstrap=bootstrap))
             result["group_labels"], result["outcome_labels"] = group_order, categories
+            if method == "auto":
+                result["selection_rule"] = "auto uses Fisher only for a registered 2×2 table; all other independent R×C tables use the existing chi-square route and sparsity rules"
         else:
             raise ValueError(f"Unsupported categorical method: {method}")
         observed_table = np.asarray(result.get("table", []), dtype=int)
@@ -1413,7 +1456,7 @@ def execute_analysis(input_root: Path, spec: dict[str, Any], max_rows: int, seed
             if method in {"mann_whitney", "welch", "welch_t", "paired_t"}:
                 raise ValueError(f"Method {method} is incompatible with {len(group_order)} groups")
             if method == "kruskal":
-                result = dict(base, **core.kruskal_independent(arrays, group_order, alpha=alpha, seed=local_seed, bootstrap=bootstrap))
+                result = dict(base, **core.kruskal_independent(arrays, group_order, alpha=alpha, seed=local_seed, bootstrap=bootstrap, unit=unit))
             else:
                 selected = method
                 if method == "auto":
@@ -1442,6 +1485,9 @@ def execute_analysis(input_root: Path, spec: dict[str, Any], max_rows: int, seed
     if not spec.get("observation_unit") and method != "descriptive":
         result["status"] = "needs_review"
         issues.append("Observation unit is not declared in the analysis plan")
+    if not spec.get("question") and method != "descriptive":
+        result["status"] = "needs_review"
+        issues.append("Research question is not declared; the workflow does not infer it from column names")
     result["issues"] = list(result.get("issues", [])) + issues
     result["cleaning"] = cleaning
     return result, data, records, query, outlier_records(data, records, spec), cleaning
@@ -1567,6 +1613,51 @@ def append_csv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) ->
         writer.writerows(rows)
 
 
+DECISION_TABLE_FIELDS = (
+    "analysis_id", "question", "outcome", "outcome_type", "outcome_unit",
+    "design", "observation_unit", "unit_id", "group", "group_order",
+    "pair_id", "predictor", "predictor_unit", "method", "alternative",
+    "alpha", "role", "family",
+)
+
+
+def derive_decision_table(analyses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project only agent-registered semantics; never infer a study design."""
+    derived = []
+    for spec in analyses:
+        if not isinstance(spec, dict):
+            raise ValueError("Every analyses item must be an object")
+        clean = core.clean_json(spec)
+        item = {name: clean[name] for name in DECISION_TABLE_FIELDS if name in clean}
+        for required_semantic in ("question", "design", "observation_unit", "outcome_type"):
+            item.setdefault(required_semantic, None)
+        derived.append(item)
+    return derived
+
+
+def validate_contract_values(values: Any, path: str = "") -> None:
+    """Reject protected computed/status/evidence keys at every nesting level."""
+    if isinstance(values, dict):
+        for key, value in values.items():
+            child = f"{path}.{key}" if path else str(key)
+            if normalize_name(key) in PROTECTED_FIELDS:
+                raise ValueError(f"Computed/protected field cannot be supplied as a contract patch: {child}")
+            validate_contract_values(value, child)
+    elif isinstance(values, list):
+        for index, value in enumerate(values):
+            validate_contract_values(value, f"{path}[{index}]")
+
+
+def sanitize_contract_values(values: Any) -> Any:
+    """Internal API compatibility: discard protected patches, keep canonical payload."""
+    if isinstance(values, dict):
+        return {key: sanitize_contract_values(value) for key, value in values.items()
+                if normalize_name(key) not in PROTECTED_FIELDS}
+    if isinstance(values, list):
+        return [sanitize_contract_values(value) for value in values]
+    return values
+
+
 def command_run(args: argparse.Namespace) -> int:
     input_root, work_root, output_root = Path(args.input).resolve(), Path(args.work).resolve(), Path(args.output).resolve()
     state_path = work_root / "result-state.json"
@@ -1590,7 +1681,14 @@ def command_run(args: argparse.Namespace) -> int:
             path.unlink()
     state["results"], state["queries"], state["figures"], state["multiplicity"] = [], [], [], []
     state["workflow_errors"] = []
-    state["decision_table"] = plan.get("decision_table", [])
+    if "decision_table" in plan:
+        if not isinstance(plan["decision_table"], list):
+            raise ValueError("decision_table must be a list when supplied; omit it to derive registered fields from analyses")
+        state["decision_table"] = plan["decision_table"]
+        state["decision_table_source"] = "explicit_plan"
+    else:
+        state["decision_table"] = derive_decision_table(plan["analyses"])
+        state["decision_table_source"] = "derived_from_analyses_without_semantic_inference"
     state["cleaning_rules"] = []
     state["uncertainty"] = [item for item in state.get("uncertainty", []) if not str(item).startswith("Analysis has not yet run")]
     state["finalized"] = False
@@ -1647,7 +1745,7 @@ def command_run(args: argparse.Namespace) -> int:
     # Family adjustment can change the interpretation; regenerate it once from the single numeric source.
     for result in state["results"]:
         result["interpretation"] = generate_interpretation(result, args.language)
-    save_reproducibility(work_root, output_root, input_root, plan, seed)
+    save_reproducibility(work_root, output_root, input_root, plan, seed, state=state)
     state = read_json(work_root / "result-state.json")
     state["plan_sha256"] = hashlib.sha256(json.dumps(core.clean_json(plan), sort_keys=True).encode("utf-8")).hexdigest()
     state["seed"] = seed
@@ -1674,9 +1772,7 @@ def command_finalize(args: argparse.Namespace) -> int:
         values = read_json(Path(args.contract_values).resolve())
         if not isinstance(values, dict):
             raise ValueError("contract-values must be a JSON object")
-        for key in values:
-            if normalize_name(key) in PROTECTED_FIELDS:
-                raise ValueError(f"Computed/protected field cannot be supplied as a contract patch: {key}")
+        validate_contract_values(values)
         state["contract_values"] = values
     if args.narrative:
         shutil.copy2(Path(args.narrative).resolve(), output_root / "narrative.json")
@@ -1697,15 +1793,73 @@ def command_finalize(args: argparse.Namespace) -> int:
     return 0 if final_status != "failed" else 1
 
 
+def command_analyze(args: argparse.Namespace) -> int:
+    """Run the four existing stages without weakening their failure codes."""
+    common = {"input": args.input, "work": args.work, "output": args.output, "language": args.language}
+    inspect_code = command_inspect(argparse.Namespace(**common))
+    if inspect_code:
+        return inspect_code
+    run_code = command_run(argparse.Namespace(**common, plan=args.plan))
+    # A completed run with per-analysis failures still has honest state worth
+    # finalizing and auditing. Plan-level exceptions propagate to main instead.
+    finalize_code = command_finalize(argparse.Namespace(
+        **common, narrative=args.narrative, contract_values=args.contract_values,
+    ))
+    validate_code = command_validate(argparse.Namespace(input=args.input, output=args.output))
+    result_code = max(inspect_code, run_code, finalize_code, validate_code)
+    print(json.dumps({"entry": "analyze", "stage_exit_codes": {
+        "inspect": inspect_code, "run": run_code, "finalize": finalize_code, "validate": validate_code,
+    }, "exit_code": result_code}, ensure_ascii=False))
+    return result_code
+
+
+def nonfinite_json_paths(value: Any, path: str = "result") -> list[str]:
+    paths = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            paths.extend(nonfinite_json_paths(item, f"{path}.{key}"))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            paths.extend(nonfinite_json_paths(item, f"{path}[{index}]"))
+    elif isinstance(value, float) and not math.isfinite(value):
+        paths.append(path)
+    return paths
+
+
+def affirmative_interpretation_errors(text: Any, path: str) -> list[str]:
+    """Target strong affirmative equivalence/causal claims, not cautious negations."""
+    if not isinstance(text, str) or not text:
+        return []
+    errors = []
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?。！？])\s+|\n+", text) if part.strip()]
+    for sentence in sentences:
+        lower = sentence.lower()
+        negated = any(token in lower for token in ("not ", "no ", "never", "cannot", "doesn't", "don't")) or any(token in sentence for token in ("不", "未", "不能", "无法", "并非"))
+        equivalence = bool(re.search(r"(?i)\b(?:prove[sn]?|demonstrate[sn]?|establish(?:es|ed)?)\s+(?:\w+\s+){0,3}(?:equivalence|equality)\b", sentence)
+                           or re.search(r"(?i)\b(?:are|is|were)\s+(?:\w+\s+){0,2}equivalent\b", sentence)
+                           or re.search(r"证明.{0,16}(?:相等|等效|无差异)", sentence)
+                           or re.search(r"(?:不显著|未检出).{0,24}(?:相等|等效)", sentence))
+        causal = bool(re.search(r"(?i)\b(?:causes?|caused)\b|\bcausal effect (?:is|was) (?:established|proven)\b|\bproves? causation\b", sentence)
+                      or re.search(r"证明.{0,12}因果|导致", sentence))
+        if equivalence and not negated:
+            errors.append(f"{path}: non-significance/association is stated as equivalence or equality")
+        if causal and not negated:
+            errors.append(f"{path}: affirmative causal wording requires evidence beyond this statistical association")
+    return errors
+
+
 def audit_result(input_root: Path, output_root: Path) -> dict[str, Any]:
     errors, warnings = [], []
     result = read_json(output_root / "result.json")
+    for path in nonfinite_json_paths(result):
+        errors.append(f"Non-finite numeric leaf is not valid scientific JSON: {path}")
+    errors.extend(affirmative_interpretation_errors(result.get("task_response", result.get("summary")), "task_response"))
     case, case_error = load_case(input_root)
     if case_error:
         errors.append(case_error)
     contract = case.get("output_contract", {}) if case else {}
     closed = isinstance(contract, dict) and contract.get("additionalProperties") is False
-    properties = contract.get("properties", {}) if isinstance(contract, dict) else {}
+    properties = declared_contract_properties(contract)
     for key in ("case_id", "status", "sources", "uncertainty", "change_records", "analyses"):
         if key in result:
             continue
@@ -1765,6 +1919,7 @@ def audit_result(input_root: Path, output_root: Path) -> dict[str, Any]:
         errors.append("analysis_results alias differs from the script-owned analyses array")
     for item in analyses:
         aid = item.get("analysis_id")
+        errors.extend(affirmative_interpretation_errors(item.get("interpretation"), f"{aid}.interpretation"))
         if primary_ci_missing(item):
             errors.append(f"{aid}: success declared despite unavailable required primary CI")
         counts = item.get("counts", {})
@@ -1806,6 +1961,24 @@ def audit_result(input_root: Path, output_root: Path) -> dict[str, Any]:
         for comparison in item.get("comparisons", []):
             nested = comparison.get("result", {})
             comparison_test = nested.get("test", {})
+            nested_estimates = nested.get("estimates") or []
+            if nested_estimates:
+                nested_estimate = nested_estimates[0]
+                if nested_estimate.get("name") == "mean_difference":
+                    nested_value = core.finite(nested_estimate.get("value"))
+                    comparison_mean = core.finite(nested_estimate.get("comparison_mean"))
+                    reference_mean = core.finite(nested_estimate.get("reference_mean"))
+                    if nested_value is not None and comparison_mean is not None and reference_mean is not None:
+                        if not math.isclose(nested_value, comparison_mean-reference_mean, rel_tol=1e-9, abs_tol=1e-9):
+                            errors.append(f"{aid}: pairwise estimate is bound to the wrong group means/direction")
+                    nested_groups = nested.get("groups") or []
+                    if len(nested_groups) >= 2 and comparison_mean is not None and reference_mean is not None:
+                        if not math.isclose(comparison_mean, float(nested_groups[0]["mean"]), rel_tol=1e-9, abs_tol=1e-9) or not math.isclose(reference_mean, float(nested_groups[1]["mean"]), rel_tol=1e-9, abs_tol=1e-9):
+                            errors.append(f"{aid}: pairwise group labels and estimate means are inconsistent")
+                    if len(nested_estimates) > 1 and nested_estimates[1].get("name") == "hedges_g":
+                        nested_g = core.finite(nested_estimates[1].get("value"))
+                        if nested_value is not None and nested_g is not None and nested_value*nested_g < 0:
+                            errors.append(f"{aid}: pairwise standardized effect direction opposes the raw estimate")
             if not family_failed and comparison_test.get("p_value") is not None and comparison_test.get("p_value_adjusted") is None:
                 errors.append(f"{aid}: pairwise comparison lacks registered multiplicity adjustment")
             if family_failed and comparison_test.get("p_value_adjusted") is not None:
@@ -1814,6 +1987,20 @@ def audit_result(input_root: Path, output_root: Path) -> dict[str, Any]:
                 errors.append(f"{aid}: failed nested inference is hidden under parent success")
         if test.get("multiplicity") and (not closed or "multiplicity" in result) and not any(entry.get("analysis_id") == aid for entry in result.get("multiplicity", [])):
             errors.append(f"{aid}: test declares a multiplicity family but has no family record")
+    # The saved plan is an independent registration source: losing every
+    # adjusted-p marker must not hide a required family behind complete status.
+    saved_plan = read_json(output_root / "analysis-plan.json", {})
+    for family in saved_plan.get("families", []) if isinstance(saved_plan, dict) else []:
+        family_id = family.get("id")
+        for aid in family.get("members", []):
+            owner = next((entry for entry in analyses if entry.get("analysis_id") == aid), None)
+            if owner is None:
+                errors.append(f"Registered family {family_id} refers to absent analysis {aid}")
+                continue
+            if owner.get("test", {}).get("p_value_adjusted") is None:
+                errors.append(f"{aid}: registered family {family_id} has no persisted adjusted p-value")
+            if not any(entry.get("family") == family_id and entry.get("analysis_id") == aid for entry in result.get("multiplicity", [])):
+                errors.append(f"{aid}: registered family {family_id} has no persisted multiplicity record")
     # Recompute registered family adjustments from the stored independent member list.
     for family in sorted({entry.get("family") for entry in result.get("multiplicity", [])}):
         entries = [entry for entry in result.get("multiplicity", []) if entry.get("family") == family]
@@ -1829,7 +2016,10 @@ def audit_result(input_root: Path, output_root: Path) -> dict[str, Any]:
     # Revalidate the actual schema rather than trusting a previously written status.
     if contract:
         errors.extend(contract_schema_issues(contract, result))
-    for filename in ("analysis-results.json", "report.md", "environment.json"):
+    report_path = output_root / "report.md"
+    if report_path.is_file():
+        errors.extend(affirmative_interpretation_errors(report_path.read_text(encoding="utf-8"), "report.md"))
+    for filename in ("analysis-results.json", "report.md", "environment.json"): 
         if not (output_root / filename).is_file():
             errors.append(f"Required runtime artifact absent: {filename}")
     if result.get("contract_missing_fields"):
@@ -1853,6 +2043,12 @@ def parser() -> argparse.ArgumentParser:
         subparser.add_argument("--output", required=True, help="Formal runtime output directory")
         if language:
             subparser.add_argument("--language", choices=["zh", "en"], default="zh")
+    analyze_parser = subparsers.add_parser("analyze", help="Single entry: inspect, run, finalize and validate an explicit plan")
+    common(analyze_parser)
+    analyze_parser.add_argument("--plan", required=True, help="JSON analysis plan; scientific semantics remain Agent-supplied")
+    analyze_parser.add_argument("--narrative", help="Optional contextual narrative JSON; computed fields remain protected")
+    analyze_parser.add_argument("--contract-values", help="Optional task-specific non-computed contract values JSON")
+    analyze_parser.set_defaults(func=command_analyze)
     inspect_parser = subparsers.add_parser("inspect", help="Discover/profile inputs and save a contract-complete partial")
     common(inspect_parser)
     inspect_parser.set_defaults(func=command_inspect)

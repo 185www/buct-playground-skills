@@ -5,17 +5,13 @@
 设 `$S` 为 Skill 安装目录。把 `examples/` 中上述五个输入文件复制到一个临时输入目录，并将 plan 放到工作目录后，运行：
 
 ```bash
-python3 "$S/scripts/stat_workflow.py" inspect \
-  --input "$EXAMPLE_INPUT" --work "$EXAMPLE_WORK" --output "$EXAMPLE_OUTPUT"
-python3 "$S/scripts/stat_workflow.py" run \
+python3 "$S/scripts/stat_workflow.py" analyze \
   --input "$EXAMPLE_INPUT" --work "$EXAMPLE_WORK" --output "$EXAMPLE_OUTPUT" \
-  --plan "$EXAMPLE_WORK/analysis-plan.json"
-python3 "$S/scripts/stat_workflow.py" finalize \
-  --input "$EXAMPLE_INPUT" --work "$EXAMPLE_WORK" --output "$EXAMPLE_OUTPUT" \
+  --plan "$EXAMPLE_WORK/analysis-plan.json" \
   --narrative "$EXAMPLE_INPUT/narrative.json"
-python3 "$S/scripts/stat_workflow.py" validate \
-  --input "$EXAMPLE_INPUT" --output "$EXAMPLE_OUTPUT"
 ```
+
+`analyze` 内部依次执行 `inspect/run/finalize/validate`。需要逐阶段诊断时，仍可按 `SKILL.md` 第 6 节分别调用这四个原命令。
 
 开发环境对这份**合成示例**的实际一次运行得到：13 个原始行、12 个纳入行、1 个因缺失结局排除的行；control 有效 $n=7$，treatment 有效 $n=5$。完全重复记录默认保留，80 MPa 极端值未被自动删除。treatment−control 的均值差为 -11.5714286 MPa，Welch 95% CI [-37.7749929, 14.6321357]，$t=-1.0782921$、$df=6.0522701$、$p=0.3219923$，Hedges $g=-0.4860581$。`validate` 返回 `valid=true`，最终状态为 `complete`。
 
