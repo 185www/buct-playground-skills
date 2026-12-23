@@ -21,6 +21,9 @@ python3 "$S/scripts/ppt_adapt.py" run \
 /app/output/png/slide-01.png           # 第 1 页实际渲染
 /app/output/png/slide-02.png           # 第 2 页实际渲染
 /app/output/page-records.json          # 每页继承、证据和偏差
+/app/output/evidence-validation.json   # 实际来源回读
+/app/output/time-validation.json       # 190+290=480 秒的非均匀估算
+/app/output/closure.json               # 首个全稿、最终闭合和合同复核
 /app/output/result.json                # case_id + 动态合同字段
 ```
 

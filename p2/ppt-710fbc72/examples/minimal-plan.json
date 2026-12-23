@@ -13,9 +13,10 @@
   "slide_layout_map": {"1": "Target Cover", "2": "Target Content"},
   "shape_placeholder_map": {},
   "page_evidence": {
-    "1": [{"source": "source.pptx", "locator": "slide1.xml title/subtitle; notesSlide1.xml"}],
-    "2": [{"source": "paper.pdf", "locator": "page 4, Fig. 2 and its complete caption"}, {"source": "source.pptx", "locator": "slide2.xml chart relationship and embedded-data part"}]
+    "1": [{"source": "source.pptx", "locator": "ppt/slides/slide1.xml; ppt/notesSlides/notesSlide1.xml"}],
+    "2": [{"source": "paper.pdf", "locator": "PDF page 4, Fig. 2 and its complete caption"}, {"source": "source.pptx", "locator": "ppt/slides/slide2.xml; ppt/charts/chart1.xml"}]
   },
+  "page_time_seconds": {"1": 190, "2": 290},
   "deviations": {},
   "preserve_background_slides": [],
   "clone_auxiliary_types": ["ftr", "sldNum"]

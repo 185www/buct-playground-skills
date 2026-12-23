@@ -283,6 +283,59 @@ def layout_placeholders(files: dict[str, bytes], layout: str) -> list[dict[str, 
     return result
 
 
+def _overlap_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    """Return the actual intersection area of two EMU rectangles."""
+    return max(0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])) * max(
+        0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+
+
+def layout_geometry_report(files: dict[str, bytes], layout: str,
+                           page_size: tuple[int, int] | None = None) -> dict[str, Any]:
+    """Independently inspect slot geometry before a source shape is reconnected.
+
+    Placeholder type/idx identity, resolved layout/master geometry, slide bounds and
+    pairwise slot collisions are all considered. Auxiliary date/footer slots are
+    excluded from content collision checks but still must have valid geometry.
+    """
+    sw, sh = page_size or slide_size(files)
+    phs = layout_placeholders(files, layout)
+    errors: list[str] = []
+    seen: set[tuple[str, str | None]] = set()
+    for ph in phs:
+        label = "%s/%s" % (ph["type"], ph["idx"])
+        identity = (ph["type"], ph["idx"])
+        if identity in seen and ph["type"] not in AUX_TYPES:
+            errors.append("duplicate content placeholder " + label)
+        seen.add(identity)
+        geo = ph.get("geometry")
+        if not geo:
+            if ph["type"] not in AUX_TYPES:
+                errors.append("unresolved placeholder geometry " + label)
+            continue
+        x, y, w, h = geo
+        if w <= 0 or h <= 0:
+            errors.append("non-positive placeholder geometry " + label)
+        if x < 0 or y < 0 or x + w > sw or y + h > sh:
+            errors.append("placeholder outside slide " + label)
+    collisions = []
+    content = [x for x in phs if x["type"] not in AUX_TYPES and x.get("geometry") and min(x["geometry"][2:]) > 0]
+    for i, left in enumerate(content):
+        for right in content[i + 1:]:
+            intersection = _overlap_area(left["geometry"], right["geometry"])
+            if not intersection:
+                continue
+            smaller = max(1, min(left["geometry"][2] * left["geometry"][3], right["geometry"][2] * right["geometry"][3]))
+            ratio = intersection / smaller
+            if ratio > 0.05:
+                collisions.append({"left": [left["type"], left["idx"]], "right": [right["type"], right["idx"]],
+                                   "intersection_over_smaller": round(ratio, 4)})
+    if collisions:
+        errors.append("overlapping content placeholders")
+    return {"layout": layout, "feasible": not errors, "errors": errors,
+            "placeholder_count": len(phs), "content_collisions": collisions,
+            "placeholders": [{k: v for k, v in x.items() if k != "element"} for x in phs]}
+
+
 def _shape_record(shape: ET.Element, z: int, inherited: tuple[int, int, int, int] | None = None) -> dict[str, Any]:
     name, sid = shape_name_id(shape)
     graphic = shape.find(".//a:graphicData", NS)
@@ -593,6 +646,11 @@ def _fit_text(shape: ET.Element, geo: tuple[int, int, int, int] | None, role: st
     while needed > height_pt and size > min_size + 0.01:
         size = max(min_size, size - 1.0)
         lines, needed = required(size)
+    if role in TITLE_TYPES and table is None:
+        # Titles use the normalized 100% line spacing above; body/table estimates
+        # retain the more conservative 1.18 leading factor.
+        lines, needed = required(size)
+        needed = lines * size + max(0, len(paragraphs) - 1) * 1.5
     # Direct point size is an explicit layout decision; font family and text color
     # remain target-theme/layout inherited. This avoids both oversized master text
     # and silent auto-shrink while preserving scientific bold/italic/baseline.
@@ -679,38 +737,78 @@ class Adapter:
         return parse(self.target[part]).find("p:cSld", NS).get("name", "")
 
     def _choose_layout(self, source_slide: str, number: int) -> tuple[str, str]:
+        if not hasattr(self, "layout_diagnostics"):
+            self.layout_diagnostics = {}
+        page_size = slide_size(self.target)
+        reports = {layout: layout_geometry_report(self.target, layout, page_size) for layout in self.target_layouts}
         explicit = (self.plan.get("slide_layout_map") or {}).get(str(number)) or (self.plan.get("slide_layout_map") or {}).get(source_slide)
         if explicit:
             for layout in self.target_layouts:
                 if explicit in {layout, self._target_layout_name(layout)}:
-                    return layout, "explicit plan"
-            self.warnings.append("slide %d requested missing layout %r; compatible fallback selected" % (number, explicit))
+                    self.layout_diagnostics[str(number)] = reports[layout]
+                    if reports[layout]["feasible"]:
+                        return layout, "explicit plan; placeholder type/idx, bounds and overlap checks passed"
+                    self.warnings.append("slide %d requested geometrically infeasible layout %r: %s; compatible fallback selected" %
+                                         (number, explicit, "; ".join(reports[layout]["errors"])))
+                    break
+            else:
+                self.warnings.append("slide %d requested missing layout %r; compatible fallback selected" % (number, explicit))
         src = inspect_slide(self.source, source_slide)
         src_layout = src.get("layout")
         src_layout_name = ""
         if src_layout in self.source:
             src_layout_name = parse(self.source[src_layout]).find("p:cSld", NS).get("name", "").lower()
         source_types = [s["placeholder_type"] for s in src["shapes"] if s["placeholder_type"]]
-        nongeneric_text = [s for s in src["shapes"] if s["text"] and s["placeholder_type"] not in TITLE_TYPES | AUX_TYPES]
-        picture_count = sum(s["kind"] == "pic" for s in src["shapes"])
+        source_body = [s for s in src["shapes"] if s["text"] and s["placeholder_type"] not in TITLE_TYPES | AUX_TYPES]
+        pictures = [s for s in src["shapes"] if s["kind"] == "pic"]
+        charts = [s for s in src["shapes"] if s.get("is_chart")]
+        tables = [s for s in src["shapes"] if s.get("is_table")]
+        substantive_text = [s for s in source_body if s["placeholder_type"] in {"body", "obj"} or
+                            (not s["placeholder_type"] and len(source_body) == 1 and not pictures and not charts and not tables)]
+        required = (["title"] if any(t in TITLE_TYPES for t in source_types) else [])
+        required += ["subTitle"] * sum(t == "subTitle" for t in source_types)
+        required += ["body"] * len(substantive_text) + ["pic"] * len(pictures) + ["chart"] * len(charts) + ["tbl"] * len(tables)
+
+        def accepts(slot: str, role: str) -> bool:
+            if role == "title": return slot in TITLE_TYPES
+            if role == "subTitle": return slot == "subTitle"
+            if role == "body": return slot in {"body", "obj"}
+            if role == "pic": return slot in {"pic", "obj"}
+            if role == "chart": return slot in {"chart", "obj"}
+            if role == "tbl": return slot in {"tbl", "obj"}
+            return False
+
         best = None
         for layout in self.target_layouts:
             name = self._target_layout_name(layout).lower()
             phs = layout_placeholders(self.target, layout)
+            report = reports[layout]
             types = [p["type"] for p in phs]
-            score = 0.0
+            available = [p["type"] for p in phs if p["type"] not in AUX_TYPES and p.get("geometry")]
+            unmatched = []
+            # Actual bipartite greedy matching by semantic slot type, not just a count of placeholders.
+            for role in required:
+                match = next((i for i, slot in enumerate(available) if accepts(slot, role)), None)
+                if match is None: unmatched.append(role)
+                else: available.pop(match)
+            score = 4.0 * (len(required) - len(unmatched)) - 9.0 * len(unmatched)
             if number == 1 and ({"ctrTitle", "subTitle"} & set(types) or "title slide" in name or "cover" in name): score += 8
             if any(x in src_layout_name for x in ("section", "divider")) and ("section" in name or not any(t in CONTENT_PH_TYPES for t in types)): score += 6
-            if any(t in TITLE_TYPES for t in source_types) and any(t in TITLE_TYPES for t in types): score += 4
-            if nongeneric_text and any(t in CONTENT_PH_TYPES for t in types): score += 4
-            if not nongeneric_text and not picture_count and not any(t in CONTENT_PH_TYPES for t in types): score += 2
-            content_slots = sum(t in {"body", "obj", "pic", "tbl", "chart"} for t in types)
-            score += min(content_slots, max(1, len(nongeneric_text) + picture_count)) * 0.5
-            if "blank" in name and (nongeneric_text or picture_count): score -= 4
-            candidate = (score, -len(phs), layout)
+            if "content" in name and substantive_text: score += 3
+            if "section" in name and not any(x in src_layout_name for x in ("section", "divider")): score -= 3
+            if not required and not any(t in CONTENT_PH_TYPES for t in types): score += 2
+            if "blank" in name and required: score -= 4
+            if not report["feasible"]: score -= 100 + 10 * len(report["errors"])
+            report["required_roles"] = required
+            report["unmatched_roles"] = unmatched
+            report["semantic_score"] = score
+            candidate = (1 if report["feasible"] else 0, score, -len(unmatched), -len(phs), layout)
             if best is None or candidate > best[0]: best = (candidate, layout)
         chosen = best[1] if best else self.target_layouts[0]
-        reason = "role/placeholder compatibility score"
+        self.layout_diagnostics[str(number)] = reports[chosen]
+        reason = "semantic placeholder matching + geometry feasibility (type/idx, bounds, overlap)"
+        if reports[chosen]["unmatched_roles"]:
+            reason += "; independent-shape fallback required for " + ",".join(reports[chosen]["unmatched_roles"])
         if not layout_placeholders(self.target, chosen):
             reason += "; target has no placeholders, ordinary-shape fallback recorded"
         return chosen, reason
@@ -914,16 +1012,32 @@ class Adapter:
                 _remove_direct_xfrm(shape)
                 mapped_ids.add(shape_name_id(shape)[1])
                 role = target_ph["type"]
-                fit = _fit_text(shape, target_ph["geometry"], role, self.plan.get("minimum_font_sizes", {}))
+                applied_geometry = target_ph["geometry"]
+                geometry_source = target_ph["geometry_source"]
+                fit = _fit_text(shape, applied_geometry, role, self.plan.get("minimum_font_sizes", {}))
+                if fit.get("overflow_risk") and role in TITLE_TYPES and applied_geometry:
+                    # Use only actually free vertical gap before the next content slot;
+                    # never enlarge through a body slot or beyond the slide.
+                    next_tops = [p["geometry"][1] for p in target_phs if p.get("geometry") and p is not target_ph and
+                                 p["type"] not in AUX_TYPES | TITLE_TYPES and p["geometry"][1] >= applied_geometry[1] + applied_geometry[3]]
+                    if next_tops:
+                        expanded_height = min(next_tops) - applied_geometry[1] - int(th * 0.002)
+                        expanded_height = min(expanded_height, th - applied_geometry[1])
+                        if expanded_height > applied_geometry[3]:
+                            applied_geometry = (applied_geometry[0], applied_geometry[1], applied_geometry[2], expanded_height)
+                            set_geometry(shape, applied_geometry)
+                            geometry_source = "direct title expansion into measured free gap before next target slot"
+                            fit = _fit_text(shape, applied_geometry, role, self.plan.get("minimum_font_sizes", {}))
                 mappings.append({"source_shape_id": shape_name_id(shape)[1], "source_role": typ,
                                  "target_placeholder": target_ph, "target_layout": target_layout,
+                                 "applied_geometry": list(applied_geometry) if applied_geometry else None,
                                  "format_source": "target layout placeholder + target master txStyles + target theme",
-                                 "geometry_source": target_ph["geometry_source"], "text_fit": fit})
+                                 "geometry_source": geometry_source, "text_fit": fit})
                 if fit.get("overflow_risk"):
                     self.warnings.append("slide %d shape %s retains estimated text overflow at minimum readable size" % (number, shape_name_id(shape)[1]))
-            # Map remaining objects as a uniform group into the target content region.
+            # Re-flow every remaining object into its own target cell. Never apply a
+            # single source-group scale after reconnecting a different target layout.
             remaining = [x for x in shapes if shape_name_id(x)[1] not in mapped_ids and ph_type(x) not in AUX_TYPES]
-            title_geos = [p["geometry"] for p in target_phs if p["type"] in TITLE_TYPES and p["geometry"]]
             used_placeholders = {id(m["target_placeholder"]) for m in mappings}
             content_geos = [p["geometry"] for p in target_phs if p["type"] in CONTENT_PH_TYPES and p["geometry"] and id(p) not in used_placeholders]
             if content_geos:
@@ -931,47 +1045,83 @@ class Adapter:
                 tx1 = max(g[0] + g[2] for g in content_geos); ty1 = max(g[1] + g[3] for g in content_geos)
                 target_box = (tx0, ty0, tx1 - tx0, ty1 - ty0)
             else:
-                occupied = [p["geometry"] for p in target_phs if p["type"] not in AUX_TYPES and p["geometry"]]
+                occupied = [p["geometry"] for p in target_phs if p["type"] not in AUX_TYPES and p["geometry"] and id(p) in used_placeholders]
+                occupied += [p["geometry"] for p in target_phs if p["type"] in TITLE_TYPES and p["geometry"]]
                 y = max((g[1] + g[3] for g in occupied), default=int(th * 0.18)) + int(th * 0.025)
-                target_box = (int(tw * 0.06), y, int(tw * 0.88), max(1, int(th * 0.94) - y))
-            remaining_ids = {shape_name_id(x)[1] for x in remaining}
-            src_content = [s["geometry"] for s in source_inspect["shapes"] if s["shape_id"] in remaining_ids and s["geometry"]]
-            if src_content:
-                sx0 = min(g[0] for g in src_content); sy0 = min(g[1] for g in src_content)
-                sx1 = max(g[0] + g[2] for g in src_content); sy1 = max(g[1] + g[3] for g in src_content)
-                source_box = (sx0, sy0, sx1 - sx0, sy1 - sy0)
-            else:
-                src_title = [s["geometry"] for s in source_inspect["shapes"] if s["placeholder_type"] in TITLE_TYPES and s["geometry"]]
-                y = max((g[1] + g[3] for g in src_title), default=int(sh * 0.18))
-                source_box = (0, y, sw, sh - y)
-            scale = min(target_box[2] / max(1, source_box[2]), target_box[3] / max(1, source_box[3]), 1.5)
-            scale = max(0.05, scale)
-            offset_x = target_box[0] + (target_box[2] - source_box[2] * scale) / 2 - source_box[0] * scale
-            offset_y = target_box[1] + (target_box[3] - source_box[3] * scale) / 2 - source_box[1] * scale
+                target_box = (int(tw * 0.06), y, int(tw * 0.88), int(th * 0.94) - y)
             geometry_records = []
+            resolved = []
             for shape in remaining:
                 old = geometry(shape)
                 if old is None:
-                    # Source placeholder geometry may have been inherited; recover it from the inventory.
                     sid = shape_name_id(shape)[1]
                     old = next((s["geometry"] for s in source_inspect["shapes"] if s["shape_id"] == sid), None)
-                if old is None:
-                    self.warnings.append("slide %d shape %s has no resolvable geometry" % (number, shape_name_id(shape)[1]))
+                if old is None or min(old[2:]) <= 0:
+                    self.warnings.append("slide %d shape %s has no resolvable positive geometry" % (number, shape_name_id(shape)[1]))
                     continue
-                new = (old[0] * scale + offset_x, old[1] * scale + offset_y, old[2] * scale, old[3] * scale)
-                set_geometry(shape, new)
-                if local(shape.tag) == "graphicFrame":
-                    for col in shape.findall(".//a:tbl/a:tblGrid/a:gridCol", NS):
-                        if col.get("w"): col.set("w", str(max(1, int(int(col.get("w")) * scale))))
-                    for row in shape.findall(".//a:tbl/a:tr", NS):
-                        if row.get("h"): row.set("h", str(max(1, int(int(row.get("h")) * scale))))
-                fit_role = "table" if local(shape.tag) == "graphicFrame" and shape.find(".//a:tbl", NS) is not None else (ph_type(shape) or "body")
-                fit = _fit_text(shape, tuple(int(x) for x in new), fit_role, self.plan.get("minimum_font_sizes", {})) if shape_text(shape) else {"estimated": False}
-                if fit.get("overflow_risk"):
-                    self.warnings.append("slide %d unmapped shape %s has estimated text overflow" % (number, shape_name_id(shape)[1]))
-                geometry_records.append({"source_shape_id": shape_name_id(shape)[1], "old": list(old), "new": [int(x) for x in new],
-                                         "uniform_scale": scale, "kind": local(shape.tag), "text_fit": fit,
-                                         "format_source": "ordinary shape fallback; text font/color normalized to target theme"})
+                resolved.append((shape, tuple(old)))
+            if resolved and (target_box[2] <= 1000 or target_box[3] <= 1000):
+                raise ValueError("slide %d has remaining objects but no positive geometrically feasible target content region" % number)
+            # Preserve source reading rows, but compute each target rectangle and scale independently.
+            rows: list[list[tuple[ET.Element, tuple[int, int, int, int]]]] = []
+            for item in sorted(resolved, key=lambda x: (x[1][1] + x[1][3] / 2, x[1][0])):
+                shape, old = item
+                center = old[1] + old[3] / 2
+                if rows:
+                    row_geos = [x[1] for x in rows[-1]]
+                    row_center = sum(g[1] + g[3] / 2 for g in row_geos) / len(row_geos)
+                    tolerance = max(old[3], max(g[3] for g in row_geos)) * 0.55
+                    if abs(center - row_center) <= tolerance:
+                        rows[-1].append(item)
+                        rows[-1].sort(key=lambda x: x[1][0])
+                        continue
+                rows.append([item])
+            if rows:
+                gap_y = min(int(th * 0.015), int(target_box[3] * 0.04 / len(rows)))
+                usable_h = target_box[3] - gap_y * (len(rows) - 1)
+                weights = [max(g[3] for _, g in row) for row in rows]
+                total_weight = max(1, sum(weights))
+                cursor_y = target_box[1]
+                for row_index, row in enumerate(rows):
+                    row_h = usable_h if row_index == len(rows) - 1 else int(usable_h * weights[row_index] / total_weight)
+                    # Give the final row all rounding remainder so no cell crosses the target box.
+                    if row_index == len(rows) - 1:
+                        row_h = target_box[1] + target_box[3] - cursor_y
+                    gap_x = min(int(tw * 0.01), int(target_box[2] * 0.03 / max(1, len(row))))
+                    cell_w = int((target_box[2] - gap_x * (len(row) - 1)) / len(row))
+                    for column, (shape, old) in enumerate(row):
+                        cell_x = target_box[0] + column * (cell_w + gap_x)
+                        if column == len(row) - 1:
+                            cell_w = target_box[0] + target_box[2] - cell_x
+                        cell = (cell_x, cursor_y, cell_w, row_h)
+                        is_text_only = bool(shape_text(shape)) and local(shape.tag) == "sp" and not shape.findall(".//a:tbl", NS)
+                        if is_text_only:
+                            # Text frames may change aspect to wrap; scientific text itself is unchanged.
+                            new = cell
+                            scale = min(cell[2] / old[2], cell[3] / old[3])
+                        else:
+                            # Each picture/chart/table gets its own contain scale and remains centered in its cell.
+                            scale = max(0.01, min(cell[2] / old[2], cell[3] / old[3], 1.5))
+                            width, height = old[2] * scale, old[3] * scale
+                            new = (cell[0] + (cell[2] - width) / 2, cell[1] + (cell[3] - height) / 2, width, height)
+                        set_geometry(shape, new)
+                        if local(shape.tag) == "graphicFrame":
+                            for col in shape.findall(".//a:tbl/a:tblGrid/a:gridCol", NS):
+                                if col.get("w"): col.set("w", str(max(1, int(int(col.get("w")) * scale))))
+                            for tr in shape.findall(".//a:tbl/a:tr", NS):
+                                if tr.get("h"): tr.set("h", str(max(1, int(int(tr.get("h")) * scale))))
+                        fit_role = "table" if local(shape.tag) == "graphicFrame" and shape.find(".//a:tbl", NS) is not None else (ph_type(shape) or "body")
+                        fit = _fit_text(shape, tuple(int(x) for x in new), fit_role, self.plan.get("minimum_font_sizes", {})) if shape_text(shape) else {"estimated": False}
+                        if fit.get("overflow_risk"):
+                            self.warnings.append("slide %d unmapped shape %s has estimated text overflow" % (number, shape_name_id(shape)[1]))
+                        actual = geometry(shape)
+                        if actual and _overlap_area(actual, cell) != actual[2] * actual[3]:
+                            raise ValueError("slide %d independent shape placement escaped its target cell" % number)
+                        geometry_records.append({"source_shape_id": shape_name_id(shape)[1], "old": list(old), "new": [int(x) for x in new],
+                                                 "target_cell": list(cell), "uniform_scale": scale, "kind": local(shape.tag), "text_fit": fit,
+                                                 "placement": "independent contain/reflow in target cell; no source-group transform",
+                                                 "format_source": "ordinary shape fallback; text font/color normalized to target theme"})
+                    cursor_y += row_h + gap_y
             # Clone only target auxiliary placeholders, never layout prompt/title/body text.
             existing_aux = {ph_type(x) for x in shapes}
             next_shape_id = max([1] + [int(shape_name_id(x)[1]) for x in shapes if shape_name_id(x)[1].isdigit()]) + 1
@@ -998,21 +1148,39 @@ class Adapter:
             next_id += 1
             old_notes = related_part(self.source, source_slide, R + "/notesSlide")
             new_notes = related_part(self.target, target_slide, R + "/notesSlide")
+            output_inspect = inspect_slide(self.target, target_slide)
+            geometry_issues = []
+            visible = [s for s in output_inspect["shapes"] if s["placeholder_type"] not in AUX_TYPES and
+                       (s["text"] or s["kind"] in {"pic", "graphicFrame", "grpSp"}) and s.get("geometry")]
+            for shape in visible:
+                x, y, w, h = shape["geometry"]
+                if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > tw or y + h > th:
+                    geometry_issues.append("shape %s outside slide or non-positive" % shape["shape_id"])
+            for i, left in enumerate(visible):
+                for right in visible[i + 1:]:
+                    area = _overlap_area(left["geometry"], right["geometry"])
+                    smaller = min(left["geometry"][2] * left["geometry"][3], right["geometry"][2] * right["geometry"][3])
+                    if smaller > 0 and area / smaller > 0.10:
+                        geometry_issues.append("shapes %s/%s overlap %.1f%%" % (left["shape_id"], right["shape_id"], 100 * area / smaller))
+            if geometry_issues:
+                self.warnings.extend("slide %d post-layout geometry: %s" % (number, x) for x in geometry_issues)
             page_records.append({"slide_number": number, "source_slide": source_slide, "output_slide": target_slide,
                                  "source_layout": source_layout, "target_layout": target_layout, "target_layout_name": self._target_layout_name(target_layout),
                                  "target_master": target_master, "target_theme": target_theme, "layout_selection": layout_reason,
+                                 "layout_geometry_check": getattr(self, "layout_diagnostics", {}).get(str(number), {}),
+                                 "post_layout_geometry_issues": geometry_issues,
                                  "hidden": source_inspect["hidden"], "placeholder_mappings": [{**m, "target_placeholder": {k: v for k, v in m["target_placeholder"].items() if k != "element"}} for m in mappings],
                                  "ordinary_shape_fallbacks": geometry_records, "background_override_removed": background_removed,
                                  "text_format_cleanup": clean_counts, "auxiliary_placeholders_added": added_aux,
                                  "auxiliary_placeholders_omitted": sorted({p["type"] for p in target_phs if p["type"] in AUX_TYPES and p["type"] not in clone_aux and p["type"] not in existing_aux}),
                                  "auxiliary_omission_reason": "target cached date/header fields are not instantiated unless requested; target layout inheritance is unchanged",
                                  "source_notes": old_notes, "output_notes": new_notes,
-                                 "source_shape_count": len(source_inspect["shapes"]), "output_shape_count": len(inspect_slide(self.target, target_slide)["shapes"]),
+                                 "source_shape_count": len(source_inspect["shapes"]), "output_shape_count": len(output_inspect["shapes"]),
                                  "source_text": "\n".join(s["text"] for s in source_inspect["shapes"] if s["text"] and s["placeholder_type"] not in AUX_TYPES),
-                                 "output_text": "\n".join(s["text"] for s in inspect_slide(self.target, target_slide)["shapes"] if s["text"] and s["placeholder_type"] not in AUX_TYPES),
-                                 "source_formula_count": source_inspect["formula_count"], "output_formula_count": inspect_slide(self.target, target_slide)["formula_count"],
-                                 "source_has_timing": source_inspect["has_timing"], "output_has_timing": inspect_slide(self.target, target_slide)["has_timing"],
-                                 "time_seconds_estimate": None})
+                                 "output_text": "\n".join(s["text"] for s in output_inspect["shapes"] if s["text"] and s["placeholder_type"] not in AUX_TYPES),
+                                 "source_formula_count": source_inspect["formula_count"], "output_formula_count": output_inspect["formula_count"],
+                                 "source_has_timing": source_inspect["has_timing"], "output_has_timing": output_inspect["has_timing"],
+                                 "time_seconds_estimate": None, "time_allocation_validated": False})
         if any(x["output_notes"] for x in page_records) and related_part(self.target, "ppt/presentation.xml", NOTES_MASTER_REL) is None:
             # A template without a notes master may still receive source notes. Preserve that
             # source notes master/theme as non-slide parts and register it in presentation.xml.
@@ -1043,11 +1211,8 @@ class Adapter:
         save_package(output_path, self.target)
         dependencies = self._dependency_reconciliation()
         final = inventory(output_path)
-        # Distribute a clearly marked estimate; never call it rehearsed timing.
-        total_minutes = self.plan.get("total_minutes")
-        if isinstance(total_minutes, (int, float)) and total_minutes > 0 and page_records:
-            base = total_minutes * 60 / len(page_records)
-            for record in page_records: record["time_seconds_estimate"] = round(base, 1)
+        # Timing is allocated and independently read back by validate_time_plan in
+        # ppt_adapt.py; this OOXML layer never silently substitutes uniform timing.
         return AdaptResult(page_records, self.changes, self.warnings, dependencies, final)
 
     def _prune_unreachable(self) -> None:
@@ -1147,6 +1312,7 @@ def audit_structure(pptx_path: str | Path, source_path: str | Path, template_pat
     target_hashes = {x["part"]: x["sha256"] for x in target["parts"]}
     final_hashes = {x["part"]: x["sha256"] for x in final["parts"]}
     errors, warnings = [], []
+    layout_reports: dict[str, dict[str, Any]] = {}
     if expected_count is not None and final["slide_count"] != expected_count:
         errors.append("final slide count %d != required %d" % (final["slide_count"], expected_count))
     if final["slide_count"] != source["slide_count"]: errors.append("final/source slide count mismatch")
@@ -1155,6 +1321,12 @@ def audit_structure(pptx_path: str | Path, source_path: str | Path, template_pat
         for role, part, allowed in (("layout", slide["layout"], target_layouts), ("master", slide["master"], target_masters), ("theme", slide["theme"], target_themes)):
             if part not in allowed: errors.append(label + " does not use a target " + role)
             elif final_hashes.get(part) != target_hashes.get(part): errors.append(label + " target " + role + " bytes differ from the supplied template")
+        used_layout = slide.get("layout")
+        if used_layout in final_files:
+            if used_layout not in layout_reports:
+                layout_reports[used_layout] = layout_geometry_report(final_files, used_layout, final["slide_size"])
+            if not layout_reports[used_layout]["feasible"]:
+                errors.append(label + " uses geometrically infeasible layout " + used_layout)
         if i >= len(source["slides"]): continue
         src_record = source["slides"][i]
         expected_text = "\n".join(s["text"] for s in src_record["shapes"] if s["text"] and s["placeholder_type"] not in AUX_TYPES)
@@ -1166,11 +1338,32 @@ def audit_structure(pptx_path: str | Path, source_path: str | Path, template_pat
         if len(src_record["shapes"]) > 1 and len(slide["shapes"]) == 1 and slide["shapes"][0]["kind"] == "pic":
             errors.append(label + " appears to be a full-page raster replacement")
         if i < len(page_records):
+            layout_check = page_records[i].get("layout_geometry_check")
+            if not isinstance(layout_check, dict):
+                errors.append(label + " lacks layout geometry feasibility record")
+            elif not layout_check.get("feasible", False):
+                errors.append(label + " selected layout failed placeholder geometry feasibility")
+            for issue in page_records[i].get("post_layout_geometry_issues", []):
+                warnings.append(label + " post-layout geometry: " + issue)
             for mapping in page_records[i].get("placeholder_mappings", []) + page_records[i].get("ordinary_shape_fallbacks", []):
                 fit = mapping.get("text_fit", {})
                 if fit.get("overflow_risk"): errors.append(label + " has unresolved estimated text overflow")
                 if fit.get("estimated") and fit.get("effective_size_pt_estimate", 0) + 0.01 < fit.get("minimum_size_pt", 0):
                     errors.append(label + " has text below its case minimum")
+        # Re-read inherited as well as direct geometry; a mapped placeholder without
+        # a direct xfrm must not evade slide-bound checks.
+        visible = [s for s in slide["shapes"] if s["placeholder_type"] not in AUX_TYPES and
+                   (s["text"] or s["kind"] in {"pic", "graphicFrame", "grpSp"}) and s.get("geometry")]
+        for shape in visible:
+            x, y, w, h = shape["geometry"]
+            if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > final["slide_size"][0] or y + h > final["slide_size"][1]:
+                warnings.append(label + " inherited/direct shape %s extends outside slide bounds" % shape["shape_id"])
+        for j, left in enumerate(visible):
+            for right in visible[j + 1:]:
+                area = _overlap_area(left["geometry"], right["geometry"])
+                smaller = min(left["geometry"][2] * left["geometry"][3], right["geometry"][2] * right["geometry"][3])
+                if smaller > 0 and area / smaller > 0.10:
+                    warnings.append(label + " shapes %s/%s overlap after layout adaptation" % (left["shape_id"], right["shape_id"]))
     # Reconcile the current package, not only the earlier adaptation-time claim.
     for dep in dependencies:
         if dep["status"] in {"lost", "changed", "semantic_mismatch"}: errors.append("dependency reconciliation failed: " + dep["source_part"])

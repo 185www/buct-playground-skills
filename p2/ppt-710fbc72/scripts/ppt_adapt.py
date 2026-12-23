@@ -24,6 +24,7 @@ from typing import Any
 
 from contract import atomic_json, case_identifier, initial_result, populate_result
 from ooxml import Adapter, audit_structure, file_sha256, inventory
+from readback import validate_page_evidence, validate_time_plan
 
 
 def now() -> str:
@@ -109,6 +110,21 @@ def default_plan(case: dict[str, Any]) -> dict[str, Any]:
     return plan
 
 
+def default_page_evidence(source_inventory: dict[str, Any], source_path: Path) -> dict[str, list[dict[str, str]]]:
+    """Create only directly readable source-slide locators; never invent paper locators."""
+    evidence = {}
+    for slide in source_inventory.get("slides", []):
+        number = int(slide["slide_number"])
+        shape_ids = [x["shape_id"] for x in slide.get("shapes", []) if x.get("shape_id") and
+                     (x.get("text") or x.get("kind") in {"pic", "graphicFrame", "grpSp"})]
+        locator = "ppt/slides/slide%d.xml" % number
+        if shape_ids:
+            locator += " shapes " + ",".join(shape_ids)
+        evidence[str(number)] = [{"source": source_path.name, "locator": locator,
+                                  "role": "actual source-slide object readback"}]
+    return evidence
+
+
 def command_record(argv: list[str], timeout: int = 180, env: dict[str, str] | None = None) -> dict[str, Any]:
     started = time.monotonic()
     try:
@@ -128,6 +144,17 @@ def png_dimensions(path: Path) -> tuple[int, int]:
     if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
         raise ValueError("not a PNG: " + str(path))
     return struct.unpack(">II", header[16:24])
+
+
+def extra_presentations(output_dir: Path) -> list[str]:
+    """List presentation files other than the single contracted final.pptx."""
+    expected = (output_dir / "final.pptx").resolve()
+    extras = []
+    if output_dir.is_dir():
+        for path in sorted(output_dir.rglob("*")):
+            if path.is_file() and path.suffix.lower() in {".pptx", ".potx"} and path.resolve() != expected:
+                extras.append(str(path.relative_to(output_dir)))
+    return extras
 
 
 def render_deck(pptx: Path, output_dir: Path, work_dir: Path, engine: str = "libreoffice") -> dict[str, Any]:
@@ -249,9 +276,15 @@ def validate_visual(review: dict[str, Any], count: int) -> tuple[list[int], list
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
+    started_monotonic = time.monotonic()
     case_path = Path(args.case).resolve()
     output, work = Path(args.output).resolve(), Path(args.work).resolve()
     output.mkdir(parents=True, exist_ok=True); work.mkdir(parents=True, exist_ok=True)
+    if args.repair_round not in {0, 1}:
+        raise ValueError("only the initial pass and one defect-triggered repair round are permitted")
+    closure = {"started_at": now(), "repair_round": args.repair_round, "milestones": {},
+               "policy": "bounded analysis; complete deck first; at most one real-defect repair; final audit only"}
+    atomic_json(output / "closure.json", closure)
     case = read_json(case_path)
     # Contract discovery precedes expensive inspection. This file always lives in final output.
     result = initial_result(case, [], "run initialized; inputs and rendering not yet verified")
@@ -285,6 +318,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         plan = read_json(args.plan) if args.plan else default_plan(case)
         if (work / "adaptation_plan.json").exists() and not args.plan:
             plan = read_json(work / "adaptation_plan.json")
+        if not plan.get("page_evidence"):
+            plan["page_evidence"] = default_page_evidence(source_inv, source)
+            plan["evidence_allocation_mode"] = "actual_source_slide_default"
         atomic_json(work / "adaptation_plan.json", plan)
         result = populate_result(result, case, status="partial", sources=sources,
                                  uncertainty=["input inventories complete; adaptation/render/visual review pending"],
@@ -294,17 +330,30 @@ def run_pipeline(args: argparse.Namespace) -> int:
         final_pptx = output / "final.pptx"
         adapter = Adapter(source_copy, template_copy, plan)
         adapted = adapter.adapt(final_pptx)
+        time_validation = validate_time_plan(plan, adapted.page_records)
+        evidence_validation = validate_page_evidence(plan, source, case_path, len(adapted.page_records))
+        validation_errors = list(time_validation["errors"]) + list(evidence_validation["errors"])
+        validation_warnings = list(time_validation["warnings"]) + list(evidence_validation["warnings"])
+        validation_notes = list(time_validation.get("notes", [])) + list(evidence_validation.get("notes", []))
         for record in adapted.page_records:
             number = str(record["slide_number"])
             record["evidence"] = (plan.get("page_evidence") or {}).get(number, [])
+            record["evidence_validated"] = any(x["slide_number"] == record["slide_number"] and x.get("verified")
+                                               for x in evidence_validation["records"])
             record["declared_deviations"] = (plan.get("deviations") or {}).get(number, [])
+        atomic_json(work / "adaptation_plan.json", plan)
+        atomic_json(output / "time-validation.json", time_validation)
+        atomic_json(output / "evidence-validation.json", evidence_validation)
         atomic_json(output / "page-records.json", adapted.page_records)
         atomic_json(output / "dependency-reconciliation.json", adapted.dependency_records)
-        atomic_json(output / "adaptation-warnings.json", adapted.warnings)
+        atomic_json(output / "adaptation-warnings.json", adapted.warnings + validation_warnings)
+        closure["milestones"]["first_complete_editable_deck"] = {
+            "at": now(), "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),
+            "pptx_sha256": file_sha256(final_pptx), "slides": len(adapted.page_records),
+            "evidence_valid": evidence_validation["valid"], "time_valid": time_validation["valid"]}
+        atomic_json(output / "closure.json", closure)
         changes.extend(adapted.changes)
-        uncertainty = list(adapted.warnings)
-        if not all((plan.get("page_evidence") or {}).get(str(x["slide_number"])) for x in adapted.page_records):
-            uncertainty.append("one or more pages lack paper/source-locator evidence in adaptation_plan.json")
+        uncertainty = list(adapted.warnings) + validation_errors + validation_warnings + validation_notes
         current_pages = adapted.page_records
         artifacts.update({"pptx": str(final_pptx), "page_records": str(output / "page-records.json"),
                           "audit": str(output / "audit.json")})
@@ -313,12 +362,27 @@ def run_pipeline(args: argparse.Namespace) -> int:
                                  artifacts=artifacts, page_records=adapted.page_records)
         atomic_json(result_path, result)
         if args.skip_render:
-            return 0
+            closure["milestones"]["final_closure"] = {"at": now(), "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),
+                                                       "scope": "editable partial only; rendering intentionally pending"}
+            atomic_json(output / "closure.json", closure)
+            return 1 if validation_errors else 0
         render = render_deck(final_pptx, output, work, args.engine)
+        closure["milestones"]["first_complete_scorable_draft"] = {
+            "at": now(), "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),
+            "pptx_sha256": file_sha256(final_pptx), "pdf_sha256": render["pdf_sha256"], "png_count": len(render["png"])}
+        atomic_json(output / "closure.json", closure)
         artifacts.update({"pdf": render["pdf"], "png": [x["path"] for x in render["png"]],
                           "version_record": str(output / "render-manifest.json")})
         structural = audit_structure(final_pptx, source_copy, template_copy, adapted.page_records,
                                      adapted.dependency_records, adapter.expected_count)
+        extras = extra_presentations(output)
+        if extras:
+            structural["errors"].append("output directory contains additional presentation files besides final.pptx: " + ", ".join(extras))
+        structural["errors"].extend(validation_errors)
+        structural["warnings"].extend(validation_warnings)
+        structural["evidence_validation"] = {"valid": evidence_validation["valid"], "coverage": evidence_validation["coverage"]}
+        structural["time_validation"] = {"valid": time_validation["valid"], "mode": time_validation.get("mode"),
+                                         "actual_total_seconds": time_validation.get("actual_total_seconds")}
         structural["warnings"].extend(audit_bbox(output / "render-text-bbox.html"))
         structural["warnings"].extend("font fallback: %s -> %s" % (x["requested"], x["matched"])
                                       for x in render.get("font_availability", []) if x.get("fallback"))
@@ -359,6 +423,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                    "pdf_sha256": file_sha256(output / "final.pdf"), "libreoffice": render["engine_version"],
                    "status": status, "result_contract_fields": list(result.keys())}
         atomic_json(output / "version.json", version)
+        closure["milestones"]["final_closure"] = {"at": now(), "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),
+                                                   "status": status, "repair_round": args.repair_round,
+                                                   "structural_pass": structural["structural_pass"]}
+        atomic_json(output / "closure.json", closure)
         print(json.dumps({"status": status, "pptx": str(final_pptx), "pdf": str(output / "final.pdf"),
                           "png_count": len(render["png"]), "errors": structural["errors"],
                           "unchecked_slides": unchecked}, ensure_ascii=False))
@@ -368,6 +436,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         result = populate_result(result, case, status="partial", sources=sources, uncertainty=uncertainty,
                                  changes=changes + [{"operation": "exception", "type": type(exc).__name__}], artifacts=artifacts, page_records=current_pages)
         atomic_json(result_path, result)
+        closure["milestones"]["final_closure"] = {"at": now(), "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),
+                                                   "status": "partial", "error": "%s: %s" % (type(exc).__name__, str(exc))}
+        atomic_json(output / "closure.json", closure)
         print(json.dumps({"status": "partial", "error": str(exc), "result": str(result_path)}, ensure_ascii=False), file=sys.stderr)
         return 2
 
@@ -385,7 +456,27 @@ def audit_existing(args: argparse.Namespace) -> int:
     adaptation_warnings = read_json(adaptation_warnings_path) if adaptation_warnings_path.exists() else []
     expected = plan.get("exact_slide_count") or plan.get("exact_page_count") or plan.get("slide_count") or plan.get("page_count")
     final_pptx, final_pdf = output / "final.pptx", output / "final.pdf"
+    time_validation = validate_time_plan(plan, pages)
+    evidence_validation = validate_page_evidence(plan, Path(args.source).resolve(), Path(args.case).resolve(), len(pages))
+    validation_errors = list(time_validation["errors"]) + list(evidence_validation["errors"])
+    validation_warnings = list(time_validation["warnings"]) + list(evidence_validation["warnings"])
+    validation_notes = list(time_validation.get("notes", [])) + list(evidence_validation.get("notes", []))
+    for record in pages:
+        record["evidence_validated"] = any(x["slide_number"] == record["slide_number"] and x.get("verified")
+                                           for x in evidence_validation["records"])
+    atomic_json(work / "adaptation_plan.json", plan)
+    atomic_json(output / "time-validation.json", time_validation)
+    atomic_json(output / "evidence-validation.json", evidence_validation)
+    atomic_json(output / "page-records.json", pages)
     structural = audit_structure(final_pptx, args.source, args.template, pages, dependencies, expected)
+    extras = extra_presentations(output)
+    if extras:
+        structural["errors"].append("output directory contains additional presentation files besides final.pptx: " + ", ".join(extras))
+    structural["errors"].extend(validation_errors)
+    structural["warnings"].extend(validation_warnings)
+    structural["evidence_validation"] = {"valid": evidence_validation["valid"], "coverage": evidence_validation["coverage"]}
+    structural["time_validation"] = {"valid": time_validation["valid"], "mode": time_validation.get("mode"),
+                                     "actual_total_seconds": time_validation.get("actual_total_seconds")}
     structural["warnings"].extend(audit_bbox(output / "render-text-bbox.html"))
     render = read_json(output / "render-manifest.json")
     structural["warnings"].extend("font fallback: %s -> %s" % (x["requested"], x["matched"])
@@ -410,7 +501,7 @@ def audit_existing(args: argparse.Namespace) -> int:
                             "png_count": len(png), "engine_version": render.get("engine_version")}
     structural["structural_pass"] = not structural["errors"]
     atomic_json(output / "audit.json", structural)
-    uncertainty = list(dict.fromkeys(structural["errors"] + structural["warnings"] + adaptation_warnings + visual_issues + list(plan.get("uncertainty", []))))
+    uncertainty = list(dict.fromkeys(structural["errors"] + structural["warnings"] + adaptation_warnings + visual_issues + validation_notes + list(plan.get("uncertainty", []))))
     if unchecked: uncertainty.append("visual/source/target review incomplete for slides: " + ",".join(map(str, unchecked)))
     evidence_missing = [str(x["slide_number"]) for x in pages if not x.get("evidence")]
     if evidence_missing: uncertainty.append("pages lack source-locator evidence: " + ",".join(evidence_missing))
@@ -429,6 +520,12 @@ def audit_existing(args: argparse.Namespace) -> int:
     atomic_json(output / "version.json", {"case_id": case_identifier(case), "audited_at": now(),
                 "python": sys.version, "final_pptx_sha256": file_sha256(final_pptx), "pdf_sha256": file_sha256(final_pdf),
                 "libreoffice": render.get("engine_version"), "status": status, "result_contract_fields": list(result.keys())})
+    closure_path = output / "closure.json"
+    closure = read_json(closure_path) if closure_path.exists() else {"milestones": {}}
+    closure["milestones"]["final_contract_audit"] = {"at": now(), "status": status,
+                                                       "structural_pass": structural["structural_pass"],
+                                                       "evidence_valid": evidence_validation["valid"], "time_valid": time_validation["valid"]}
+    atomic_json(closure_path, closure)
     print(json.dumps({"status": status, "errors": structural["errors"], "warnings": structural["warnings"],
                       "unchecked_slides": unchecked, "visual_issues": visual_issues}, ensure_ascii=False))
     return 1 if structural["errors"] else 0
@@ -445,6 +542,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--source"); run.add_argument("--template"); run.add_argument("--plan"); run.add_argument("--visual-review")
     run.add_argument("--work", required=True); run.add_argument("--output", required=True)
     run.add_argument("--engine", default="libreoffice"); run.add_argument("--skip-render", action="store_true")
+    run.add_argument("--repair-round", type=int, default=0, choices=[0, 1],
+                     help="0 initial pass; 1 only after a concrete observed defect; later repair loops are rejected")
     render = sub.add_parser("render", help="fresh LibreOffice PDF and all-page PNG export")
     render.add_argument("--pptx", required=True); render.add_argument("--work", required=True); render.add_argument("--output", required=True)
     render.add_argument("--engine", default="libreoffice")

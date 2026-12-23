@@ -38,16 +38,17 @@ python3 "$S/scripts/ppt_adapt.py" run \
   --work /app/work --output /app/output --engine libreoffice
 ```
 
-已有 `/app/work/adaptation_plan.json` 时自动复用；也可用 `--plan /app/work/reviewed-plan.json` 显式指定。每次渲染均在独立临时目录重新产生 PDF 和全页 PNG，旧文件哈希不能冒充新导出。
+已有 `/app/work/adaptation_plan.json` 时自动复用；也可用 `--plan /app/work/reviewed-plan.json` 显式指定。每次渲染均在独立临时目录重新产生 PDF 和全页 PNG，旧文件哈希不能冒充新导出。只有实际缺陷才追加一次 `--repair-round 1`；接口只接受初始 0 和修复 1，拒绝后续循环修复。
 
 计划主要字段：
 
 - `case`：实际 case 的只读副本，用于核对冻结约束。
 - `audience`、`total_minutes`、`exact_slide_count`：与 case 一致；不一致会产生未解决告警。
-- `slide_layout_map`：如 `{"1": "Target Cover", "2": "Target Content"}`。
-- `shape_placeholder_map`：如 `{"4": {"6": "body", "7": "obj"}}`，键可为源 shape ID 或 name。
+- `slide_layout_map`：如 `{"1": "Target Cover", "2": "Target Content"}`。自动/显式选择均检查 placeholder 类型、槽位重叠、页面边界和语义容量；不可行项明确降级。
+- `shape_placeholder_map`：如 `{"4": {"6": "body", "7": "obj"}}`，键可为源 shape ID 或 name。剩余对象独立放入目标单元格，不做源组统一缩放。
 - `minimum_font_sizes`：`title/body/table` 的点值下限。
-- `page_evidence`：每页最小充分来源定位列表。
+- `page_evidence`：每页最小充分来源定位列表。支持实际 PPTX slide/shape/可达部件/XLSX 单元格、PDF 页及可选 quote、UTF-8 文本行或标签回读；PPTX 定位必须含实际 slide part、shape ID、可达部件或工作簿单元格锚点，只有抽象标签会被拒绝。错误来源、错页、漏页和 quote 不匹配均拒绝 complete。
+- `page_time_seconds`：如 `{"1": 45, "2": 125}`；必须恰好覆盖全稿、逐页为正且合计等于 `total_minutes × 60`。未提供时生成内容加权非均匀估算；所有时间都标记为估算而非排练。
 - `deviations`：逐页替代、直接几何和其他允许偏差。
 - `preserve_background_slides`：仅任务明确允许保留源背景的页码。
 - `clone_auxiliary_types`：默认 `['ftr', 'sldNum']`；只有任务要求才加入 `dt` 或 `hdr`。
@@ -76,7 +77,7 @@ python3 "$S/scripts/ppt_adapt.py" audit \
   --visual-review /app/work/visual-review.json
 ```
 
-该命令重新打开当前 PPTX/PDF/PNG，而非信任适配时缓存；检出结构错误返回非零。视觉未完成、证据缺失、适配/渲染告警或科学问题均保持 `partial`。
+该命令重新打开当前 PPTX/PDF/PNG，而非信任适配时缓存；每页 `layout_geometry_check` 缺失或不可行、当前终稿实际使用的 layout 几何不可行、`/app/output` 除 `final.pptx` 外出现其他 pptx/potx，均作为结构错误返回非零。视觉未完成、证据缺失、适配/渲染告警或科学问题均保持 `partial`。
 
 仅重新渲染可运行：
 
@@ -87,11 +88,13 @@ python3 "$S/scripts/ppt_adapt.py" render \
 
 ## 输出文件
 
-- `final.pptx`：唯一终稿，全页文本、形状、表格和原生图表保持独立可编辑。
+- `final.pptx`：唯一终稿，output 根目录不得残留其他 pptx/potx；全页文本、形状、表格和原生图表保持独立可编辑。
 - `final.pdf`、`png/slide-NN.png`：同版本导出件。
 - `page-records.json`：逐页继承、格式来源、文本/公式/动画、证据、估算时间和偏差。
 - `dependency-reconciliation.json`：普通部件字节对账及 `.rels` 语义对账。
 - `render-manifest.json`、`audit.json`、`visual-review.json`、`adaptation-warnings.json`、`version.json`：过程与验收记录。
+- `evidence-validation.json`、`time-validation.json`：重新打开实际来源后的逐页证据与时间回读，错误会使审计非零并保持 partial。
+- `closure.json`：首个完整可编辑稿、首个完整可评分稿、最终闭合和最终合同审计里程碑；`repair_round` 至多为 1。
 - `result.json`：精确 `case_id` 加原 `output_contract` 允许的字段。
 
 `case_id` 是 Harbor 明确要求的运行时信封字段。除该字段外，不向闭合合同增加任意键；若合同自身声明 `additionalProperties=false`，其允许列表应显式包含 `case_id`。若实际 case 同时禁止该必填字段，保留上游冲突说明并保持 `partial`，不静默选择方便解释。
