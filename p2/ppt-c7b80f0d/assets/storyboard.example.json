@@ -15,6 +15,24 @@
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
+  "source_coverage": {
+    "path": "source-coverage.json",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "coverage_deferrals": [
+    {
+      "coverage_id": "C_EXAMPLE_ABLATION",
+      "reason_code": "time_budget",
+      "reason": "Replace with a specific source-aware reason for deferring this selective ablation within the actual talk budget.",
+      "impact": "Replace with the claim scope that remains unsupported."
+    },
+    {
+      "coverage_id": "C_EXAMPLE_VARIANT",
+      "reason_code": "audience_relevance",
+      "reason": "Replace with a specific audience and narrative reason for omitting this selective model variant.",
+      "impact": "Replace with the comparison that cannot be made."
+    }
+  ],
   "evidence_inventory": [
     {
       "evidence_id": "E_EXAMPLE_PROBLEM",
@@ -66,6 +84,7 @@
       "items": [
         {"item_id": "S01-I01", "role": "problem", "text": "Replace with a concise source-bound point", "evidence_ids": ["E_EXAMPLE_PROBLEM"]}
       ],
+      "coverage_adoptions": [],
       "visuals": [],
       "notes": [
         {"note_id": "S01-N01", "text": "Replace with emphasis, scope and a transition that does not repeat the visible text.", "evidence_ids": ["E_EXAMPLE_PROBLEM"]}
@@ -80,10 +99,13 @@
       "title": "Example method claim",
       "title_evidence_ids": ["E_EXAMPLE_METHOD"],
       "claim": "Replace with the paper's actual mechanism",
-      "claim_evidence_ids": ["E_EXAMPLE_METHOD"],
+      "claim_evidence_ids": ["E_EXAMPLE_METHOD", "CE_EXAMPLE_METHOD"],
       "duration_seconds": 70,
       "items": [
-        {"item_id": "S02-I01", "role": "method", "text": "Replace with the method and its necessary conditions", "evidence_ids": ["E_EXAMPLE_METHOD"]}
+        {"item_id": "S02-I01", "role": "method", "text": "Replace with the method and its necessary conditions", "evidence_ids": ["E_EXAMPLE_METHOD", "CE_EXAMPLE_METHOD"]}
+      ],
+      "coverage_adoptions": [
+        {"coverage_id": "C_EXAMPLE_METHOD", "content_ids": ["S02-I01"], "visible_scope_terms": []}
       ],
       "visuals": [],
       "notes": [
@@ -99,10 +121,13 @@
       "title": "Example result claim",
       "title_evidence_ids": ["E_EXAMPLE_RESULT"],
       "claim": "Replace with the key result at the strength reported",
-      "claim_evidence_ids": ["E_EXAMPLE_RESULT"],
+      "claim_evidence_ids": ["E_EXAMPLE_RESULT", "CE_EXAMPLE_EXPERIMENT"],
       "duration_seconds": 70,
       "items": [
-        {"item_id": "S03-I01", "role": "result", "text": "Replace with the exact comparison scope and attribution", "evidence_ids": ["E_EXAMPLE_RESULT"]}
+        {"item_id": "S03-I01", "role": "result", "text": "Replace with the exact comparison scope and attribution", "evidence_ids": ["E_EXAMPLE_RESULT", "CE_EXAMPLE_EXPERIMENT"]}
+      ],
+      "coverage_adoptions": [
+        {"coverage_id": "C_EXAMPLE_EXPERIMENT", "content_ids": ["S03-I01"], "visible_scope_terms": []}
       ],
       "visuals": [],
       "notes": [
@@ -123,6 +148,7 @@
       "items": [
         {"item_id": "S04-I01", "role": "limitation", "text": "Replace with the actual limitation or scoped unreported item", "evidence_ids": ["E_EXAMPLE_LIMIT"]}
       ],
+      "coverage_adoptions": [],
       "visuals": [],
       "notes": [
         {"note_id": "S04-N01", "text": "Replace with the exact conclusion strength and remaining uncertainty; do not exceed the source.", "evidence_ids": ["E_EXAMPLE_LIMIT"]}

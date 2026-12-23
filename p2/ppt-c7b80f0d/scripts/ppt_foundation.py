@@ -13,6 +13,8 @@ Python 3 CLI (no dependency installation is performed).  Typical formal-run comm
       --payload /app/work/result_content.json
   python3 ppt_foundation.py validate-result \
       --input /input --work /app/work --output /app/output --final
+  python3 ppt_foundation.py stage-output \
+      --input /input --work /app/work --output /app/output
 
 ``inspect`` calls the same initialization routine as ``init-result`` before
 extracting source text.  PDF pages and XML passages are written below
@@ -49,7 +51,7 @@ import tempfile
 from contextlib import contextmanager
 
 
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.1.0"
 RUNTIME_KEYS = ("case_id", "status", "sources", "uncertainty", "change_records")
 ADDITIVE_KEYS = {"sources", "uncertainty", "change_records"}
 PARAGRAPH_TAGS = {"p", "para", "paragraph"}
@@ -1373,6 +1375,172 @@ def command_validate(args):
     return 0
 
 
+def _atomic_copy_binary(source, destination):
+    """Copy bytes atomically with a temporary file beside the destination."""
+    source, destination = Path(source), Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(
+        dir=str(destination.parent), prefix=".%s." % destination.name, suffix=".tmp"
+    )
+    committed = False
+    try:
+        with os.fdopen(fd, "wb") as out_handle, source.open("rb") as in_handle:
+            while True:
+                block = in_handle.read(1024 * 1024)
+                if not block:
+                    break
+                out_handle.write(block)
+            out_handle.flush()
+            os.fsync(out_handle.fileno())
+        os.replace(temporary, str(destination))
+        committed = True
+    finally:
+        if not committed:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def command_stage_output(args):
+    """Copy the current audited manifests into output and stage a closing payload.
+
+    This removes deterministic copy/path bookkeeping from the closing path; it
+    never supplies scientific content, uncertainty or change records, and it
+    refuses a failed audit or any artifact whose hash differs from the audit.
+    """
+    work = Path(args.work).resolve()
+    output_dir = Path(args.output).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    context = prepare_case(args.input, args.work, snapshot=False)
+    case_id = context["case_id"]
+    manifests = {
+        "deck-export.json": work / "deck-export.json",
+        "deck-audit.json": work / "deck-audit.json",
+        "deck-package.json": work / "deck-package.json",
+    }
+    missing = [name for name, path in manifests.items() if not path.is_file()]
+    if missing:
+        raise FoundationError("stage-output requires current work manifests: %s" % ", ".join(missing))
+    export = read_json_object(manifests["deck-export.json"], "deck export manifest")
+    audit = read_json_object(manifests["deck-audit.json"], "deck audit")
+    if audit.get("case_id") != case_id:
+        raise FoundationError("deck audit case_id %r does not match case.json case_id %r" %
+                              (audit.get("case_id"), case_id))
+    if audit.get("status") not in ("partial", "complete") or audit.get("errors"):
+        raise FoundationError("current deck audit is failed or contains errors; "
+                              "run audit after the final export and fix all errors before staging output")
+    existing = existing_result(output_dir)
+    state = load_run_status(work)
+
+    def output_artifact(field, default):
+        raw = existing.get(field)
+        if not isinstance(raw, str) or not raw.strip():
+            raw = default
+        candidate = Path(raw)
+        resolved = (output_dir / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+        try:
+            relative = resolved.relative_to(output_dir).as_posix()
+        except ValueError:
+            raise FoundationError("$%s resolves outside the output directory: %s" % (field, raw))
+        if not resolved.is_file():
+            raise FoundationError("$%s artifact is missing: %s" % (field, raw))
+        return resolved, relative
+
+    pptx, pptx_rel = output_artifact("presentation", "presentation.pptx")
+    pdf, pdf_rel = output_artifact("pdf", "presentation.pdf")
+    evidence_map, em_rel = output_artifact("evidence_map", "evidence-map.json")
+    notes, notes_rel = output_artifact("speaker_notes", "speaker-notes.md")
+    early = (audit.get("early_artifacts") or {}).get("files", {})
+    render = audit.get("render") or {}
+    expected = {
+        "presentation": (pptx_rel, pptx, audit.get("pptx_sha256")),
+        "pdf": (pdf_rel, pdf, (render.get("export_manifest") or {}).get("pdf_sha256")),
+        "evidence_map": (em_rel, evidence_map, (early.get("evidence_map") or {}).get("sha256")),
+        "speaker_notes": (notes_rel, notes, (early.get("speaker_notes") or {}).get("sha256")),
+    }
+    for label, (_, resolved, expected_hash) in expected.items():
+        if not isinstance(expected_hash, str) or not expected_hash:
+            raise FoundationError("deck audit has no current hash for %s; rerun audit" % label)
+        if sha256_file(resolved) != expected_hash:
+            raise FoundationError("%s hash differs from the current deck audit; rerun audit before staging" % label)
+    pngs = render.get("pngs") or []
+    if not pngs:
+        raise FoundationError("deck audit has no rendered page PNG records; rerun audit")
+    existing_previews = existing.get("png_previews")
+    if isinstance(existing_previews, list) and existing_previews and isinstance(existing_previews[0], str):
+        png_dir = (output_dir / existing_previews[0]).resolve().parent
+    else:
+        png_dir = output_dir / "presentation-png"
+    preview_rels = []
+    for record in pngs:
+        name = record.get("file") if isinstance(record, dict) else None
+        expected_hash = record.get("sha256") if isinstance(record, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(expected_hash, str) or not expected_hash:
+            raise FoundationError("deck audit PNG record is incomplete")
+        candidate = (png_dir / Path(name).name).resolve()
+        try:
+            relative = candidate.relative_to(output_dir).as_posix()
+        except ValueError:
+            raise FoundationError("audited PNG resolves outside the output directory: %s" % name)
+        if not candidate.is_file():
+            raise FoundationError("audited PNG is missing from output: %s" % relative)
+        if sha256_file(candidate) != expected_hash:
+            raise FoundationError("PNG hash differs from the current deck audit: %s" % relative)
+        preview_rels.append(relative)
+    page_count = render.get("page_count")
+    if isinstance(page_count, int) and len(preview_rels) != page_count:
+        raise FoundationError("audited PNG count %d differs from audited PDF page count %d" %
+                              (len(preview_rels), page_count))
+    audit_export = render.get("export_manifest") or {}
+    if audit_export:
+        same_pngs = [
+            (item.get("file"), item.get("sha256")) for item in audit_export.get("pngs", [])
+            if isinstance(item, dict)
+        ] == [(item.get("file"), item.get("sha256")) for item in export.get("pngs", []) if isinstance(item, dict)]
+        if (audit_export.get("pptx_sha256") != export.get("pptx_sha256") or
+                audit_export.get("pdf_sha256") != export.get("pdf_sha256") or not same_pngs):
+            raise FoundationError("work/deck-export.json changed after the current audit; rerun audit")
+    copies = [
+        (manifests["deck-export.json"], output_dir / "render-version-record.json"),
+        (manifests["deck-export.json"], output_dir / "deck-export.json"),
+        (manifests["deck-audit.json"], output_dir / "deck-audit.json"),
+        (manifests["deck-package.json"], output_dir / "deck-package.json"),
+    ]
+    if (work / "visual-review.json").is_file():
+        copies.append((work / "visual-review.json", output_dir / "visual-review.json"))
+    for source, destination in copies:
+        _atomic_copy_binary(source, destination)
+    uncertainty = existing.get("uncertainty") or state.get("uncertainty") or []
+    change_records = existing.get("change_records") or state.get("change_records") or []
+    payload = {
+        "case_id": case_id,
+        "status": existing.get("status") or state.get("status") or "partial",
+        "presentation": pptx_rel,
+        "evidence_map": em_rel,
+        "speaker_notes": notes_rel,
+        "pdf": pdf_rel,
+        "png_previews": preview_rels,
+        "render_version_record": "render-version-record.json",
+        "uncertainty": uncertainty,
+        "change_records": change_records,
+    }
+    payload_path = work / "final-result-payload.staged.json"
+    atomic_write_json(payload_path, payload)
+    missing_fields = [name for name in ("uncertainty", "change_records") if not payload[name]]
+    print("staged output artifacts: audit=%s package=%s export=%s render_version_record=%s" %
+          (output_dir / "deck-audit.json", output_dir / "deck-package.json",
+           output_dir / "deck-export.json", output_dir / "render-version-record.json"))
+    print("payload=%s pages=%d missing_fields=%s" %
+          (payload_path, len(preview_rels), ",".join(missing_fields) or "none"))
+    if missing_fields:
+        print("Add real %s to %s, then run finalize --payload %s and validate-result --final" %
+              ("/".join(missing_fields), payload_path, payload_path), file=sys.stderr)
+        return 2
+    print("next: finalize --payload %s ; validate-result --final" % payload_path)
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Index research materials and maintain a contract-safe result.json."
@@ -1390,6 +1558,8 @@ def build_parser():
         ("init-result", command_init, "atomically create an early partial result from case.json"),
         ("finalize", command_finalize, "merge and project a flat Agent payload, then atomically update result"),
         ("validate-result", command_validate, "validate required keys, closed objects, types, and case_id"),
+        ("stage-output", command_stage_output,
+         "copy current audited manifests into output and stage the closing payload paths"),
     ):
         subparser = subparsers.add_parser(name, help=help_text)
         common(subparser)

@@ -1,0 +1,93 @@
+{
+  "schema_version": "1.0",
+  "case_id": "example-only-not-official",
+  "search_scope": {
+    "method": "Placeholder only: replace with the actual bounded full-source reading method and scope.",
+    "sources_reviewed": "Placeholder only: identify the actual paper and all reviewed tables, figures and sections."
+  },
+  "items": [
+    {
+      "coverage_id": "C_EXAMPLE_METHOD",
+      "evidence_id": "CE_EXAMPLE_METHOD",
+      "kind": "method_component",
+      "requirement": "core",
+      "label": "Replace with an actual critical method component",
+      "source_id": "paper",
+      "classification": "paper_method",
+      "topic": "method",
+      "pdf_page": 2,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact component statement from the actual paper.",
+      "source_asset": {
+        "kind": "original_method_text",
+        "source_id": "paper",
+        "pdf_page": 2,
+        "section": "Replace with actual section",
+        "locator": "Replace with the actual method asset locator"
+      }
+    },
+    {
+      "coverage_id": "C_EXAMPLE_EXPERIMENT",
+      "evidence_id": "CE_EXAMPLE_EXPERIMENT",
+      "kind": "primary_experiment",
+      "requirement": "core",
+      "label": "Replace with the actual main experiment",
+      "source_id": "paper",
+      "classification": "paper_result",
+      "topic": "result",
+      "pdf_page": 3,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact result statement from the actual paper.",
+      "source_asset": {
+        "kind": "original_result_table",
+        "source_id": "paper",
+        "pdf_page": 3,
+        "section": "Replace with actual section",
+        "locator": "Replace with the actual result asset locator"
+      }
+    },
+    {
+      "coverage_id": "C_EXAMPLE_ABLATION",
+      "evidence_id": "CE_EXAMPLE_ABLATION",
+      "kind": "ablation",
+      "requirement": "selective",
+      "evidence_form": "qualitative",
+      "label": "Replace with an actual optional ablation",
+      "source_id": "paper",
+      "classification": "paper_result",
+      "topic": "comparison",
+      "pdf_page": 3,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact ablation statement from the actual paper.",
+      "source_asset": {
+        "kind": "original_ablation_discussion",
+        "source_id": "paper",
+        "pdf_page": 3,
+        "section": "Replace with actual section",
+        "locator": "Replace with the actual ablation asset locator"
+      }
+    },
+    {
+      "coverage_id": "C_EXAMPLE_VARIANT",
+      "evidence_id": "CE_EXAMPLE_VARIANT",
+      "kind": "model_variant",
+      "requirement": "selective",
+      "label": "Replace with an actual optional model variant",
+      "source_id": "paper",
+      "classification": "paper_method",
+      "topic": "comparison",
+      "pdf_page": 3,
+      "section": "Replace with actual section",
+      "quote": "Replace with the exact variant statement from the actual paper.",
+      "scope_terms": ["replace-with-visible-variant"],
+      "source_asset": {
+        "kind": "original_model_configuration",
+        "source_id": "paper",
+        "pdf_page": 3,
+        "section": "Replace with actual section",
+        "locator": "Replace with the actual variant asset locator"
+      }
+    }
+  ],
+  "absent_category_rationale": {}
+}

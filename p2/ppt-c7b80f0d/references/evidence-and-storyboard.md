@@ -8,7 +8,76 @@
 
 随后创建 `/app/work/storyboard.json`。脚本验证科学内容和确定性约束，但不替 Agent 生成论文结论。
 
-## 2. 根对象与冻结约束
+## 2. 独立覆盖清单与分页决策
+
+`/app/work/source-coverage.json` 必须在 slides 之前从原文独立编写，不能由 evidence map 或页序反向生成。根对象包含 `schema_version=1.0`、准确 `case_id`、`search_scope`、`items` 和 `absent_category_rationale`。`search_scope` 记录实际阅读范围和来源；若主要实验、消融、模型变体、关键方法组件任一类在全文中不存在，必须在 `absent_category_rationale` 对该类给出有检索范围的理由。
+
+每个 item 同时是可直接绑定的 source evidence，结构为：
+
+```json
+{
+  "coverage_id": "C_DIRECT_COMPONENT_TEST",
+  "evidence_id": "CE_DIRECT_COMPONENT_TEST",
+  "kind": "primary_experiment|ablation|model_variant|method_component（四选一）",
+  "requirement": "core|selective",
+  "evidence_form": "仅 ablation 必填：quantitative|qualitative",
+  "direct_comparison": {
+    "comment": "仅 core quantitative ablation 必填；selective 或 qualitative 不需要",
+    "metric": "source-reported metric",
+    "reference_value": "direct reference-row value",
+    "treatment_value": "direct treatment-row value",
+    "condition_terms": ["actual data split", "actual comparison condition"]
+  },
+  "label": "source-derived item name",
+  "source_id": "paper",
+  "classification": "paper_result",
+  "topic": "result",
+  "pdf_page": 1,
+  "section": "actual section",
+  "table": "actual table if applicable",
+  "quote": "minimal exact contiguous source quote",
+  "scope_terms": ["visible variant, negation or condition required for this item"],
+  "source_asset": {
+    "kind": "original_table_row",
+    "source_id": "paper",
+    "pdf_page": 1,
+    "table": "same actual table",
+    "locator": "human-readable row/figure/section asset locator"
+  }
+}
+```
+
+`core` 表示支撑本题主线所必需的独立项，必须上页；`selective` 表示可因听众、时长或叙事相关性暂缓的项。不得在 storyboard 中把 core 改写成 selective 来规避覆盖。独立 `evidence_id` 不得与常规 `evidence_inventory` 重复，可被标题、claim、item、visual 或表格行直接绑定；其引文、数值、单位、物理页和图表标签接受与常规证据相同的源文复核。
+
+所有 ablation 必须声明 `evidence_form`。core 定量消融另需 `direct_comparison`：采用时，其 `metric/reference_value/treatment_value/condition_terms` 必须在 `content_ids` 的合并可见文本中出现，数据划分、参照/处理直接行值和实验条件不能只写“优于/降低若干”而缺失。相应内容仍须绑定能支持各数值和条件的实际证据；若使用可编辑表格，继续提供逐行 `row_evidence_ids`。定性 core 消融不伪造数值；selective 暂缓合法，但不得借暂缓删除主线所需 core 证据。
+
+storyboard 根级以实际文件路径和 SHA-256 绑定清单，并记录全部选择性暂缓：
+
+```json
+{
+  "source_coverage": {"path": "source-coverage.json", "sha256": "actual-64-hex"},
+  "coverage_deferrals": [{
+    "coverage_id": "C_SELECTIVE_ITEM",
+    "reason_code": "time_budget|audience_relevance|redundant_with_adopted|not_central_to_research_question|source_unreadable|other",
+    "reason": "Specific reason of at least 20 normalized characters",
+    "impact": "Claim scope that remains unsupported because of this omission"
+  }]
+}
+```
+
+每页必须有 `coverage_adoptions`（可为空数组）：
+
+```json
+"coverage_adoptions": [{
+  "coverage_id": "C_DIRECT_COMPONENT_TEST",
+  "content_ids": ["claim", "Sxx-I01", "Sxx-V01"],
+  "visible_scope_terms": ["same terms as the independent evidence"]
+}]
+```
+
+`content_ids` 只能指向当前页可见 title/claim/item/visual，不得只指 note。绑定内容必须引用该独立 `evidence_id`，并显式显示全部 `scope_terms`。同一 coverage item 可在一个主分页位置采用；其他页仍可引用同一证据提供上下文，但不能重复声明主采用决策。所有独立项必须在采用与暂缓之间恰好决策一次。`prepare` 在 evidence map 的每页写出来源资产、来源定位和可见限定语，并在根级保存独立分母与暂缓理由；另保存 `source-coverage.snapshot.json`。
+
+## 3. 根对象与冻结约束
 
 ```json
 {
@@ -25,6 +94,8 @@
   "sources": {
     "paper": {"path": "paper/article.pdf", "sha256": "actual-64-hex-sha256"}
   },
+  "source_coverage": {"path": "source-coverage.json", "sha256": "actual-independent-file-sha256"},
+  "coverage_deferrals": [],
   "evidence_inventory": [],
   "slides": [],
   "allow_slide_add_remove": false
@@ -33,7 +104,7 @@
 
 听众、总时长、精确页数和目标软件必须与 case/task 一致。时间按页分配且不得超总时长；它始终是 `planning_estimate_not_rehearsed`，不是排练测量。默认禁止增删原 starting deck 页面，只有 case/task 明确允许时才设置 `allow_slide_add_remove=true`。
 
-## 3. 最小充分证据
+## 4. 最小充分证据
 
 每条 evidence 包含：
 
@@ -59,9 +130,10 @@
 - 图号、表号与正文引用双向核对；示意图不能标成实验结果，他人结果必须保留归属。
 - `unreported` 只能说明在明确检索范围内未找到，不得变成领域或文献全称否定。
 - 模型配置、数据集、比较对象、时间和单位都要保持范围。base/big、WSJ-only/semi-supervised 等变体不得混用。
+- 原文使用 suspect、may、proposed 等假设或限定措辞时，可见 claim 不得改写成已证实机制；notes 对公式、视觉和证据定位的描述必须与页面实际存在的对象一致。
 - 对必须显式显示的范围，在 evidence 中添加 `scope_terms`，例如 `\"scope_terms\":[\"base\"]`。任何绑定该证据的标题、claim、bullet、图注或 note 若省略 `base`，会以 `evidence.scope_mismatch` 失败。不要只在讲稿或 conditions 中隐藏变体。
 
-## 4. 页面与内容项
+## 5. 页面与内容项
 
 ```json
 {
@@ -77,6 +149,9 @@
     {"item_id": "S03-I01", "role": "configuration", "text": "Base configuration: ...", "evidence_ids": ["E_BASE"], "level": 0}
   ],
   "visuals": [],
+  "coverage_adoptions": [
+    {"coverage_id": "C_METHOD", "content_ids": ["claim"], "visible_scope_terms": []}
+  ],
   "notes": [
     {"note_id": "S03-N01", "text": "Explain conditions, transition and likely questions without transcribing visible text.", "evidence_ids": ["E_METHOD"]}
   ],
@@ -91,7 +166,7 @@
 
 页序按问题 → 方法 → 关键结果 → 限制/结论组织，不按 PDF 段落顺序照搬。标题、claim、每条 bullet、视觉、图注和每条 note 都有独立 ID 与 evidence IDs。一页一个可辩护主张；需要多个条件时，把条件留在同页或讲稿中，不能为简化而删掉。
 
-## 5. 真实论文裁剪与可编辑视觉
+## 6. 真实论文裁剪与可编辑视觉
 
 ### source_crop
 
@@ -135,7 +210,11 @@
 
 用于真实可编辑说明或线性 Unicode 公式，必须提供 `text`、`evidence_ids`、`caption`（若需要）、`limitation` 和 `box`。不把它伪装成原生公式、图表或 SmartArt。
 
-## 6. 模板定位与页面编辑
+公式需要分行时，在等号或运算符之前、函数边界或语义分组边界换行；不得让一行以 `/`、等号或其他运算符结束后才在下一行续接。`prepare` 检查显式断行，`audit` 使用实际 PDF 的 `pdftotext -layout` 输出检查自动换行。优先缩短符号表述、调整栏宽或拆分有独立含义的可编辑文本，不以缩小字号掩盖。
+
+信息分区以主张、证据和条件的关系决定：正文只保留讲解必需短语，来源定位在图注/表格附近可见，详细备答进入 notes。不得以增加 shape 数、装饰、图标、过小字体或压缩原图为覆盖手段。
+
+## 7. 模板定位与页面编辑
 
 - `layout` 使用实际 layout 名称或 `Master::Layout`；缺失即失败，不退回默认 master。
 - `placeholder_idx` 定位实际 slide placeholder；`shape_id` 定位现有 shape；`box` 只用于允许的文本/视觉位置。

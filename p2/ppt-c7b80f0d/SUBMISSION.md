@@ -6,6 +6,8 @@
 
 本作品处理这一具体问题：从真实论文和 starting deck 生成可编辑、可讲解、可回溯证据的学术 PPT，同时保留实际 PDF/PNG 渲染和版本记录。它不替代论文精读、学术写作或科研绘图。
 
+> **R4 本地优化状态：未提交。** R4 在 R3.1 之上只做两类可验证改动：`audit` 增加 source_crop 边缘墨迹检查（`geometry.crop_edge_content`/`geometry.crop_edge_near`），补上 R3 bad-crop 自动漏检；`ppt_foundation.py` 增加 `stage-output` 收尾助手，确定性复制已审计清单并生成 closing payload，缩短 R3.1 未跑完的 finalize 路径。科学门禁未删除。R3/R3.1 的 900 秒冷启动与盲审结论仍见候选外 `../R3_RESULTS.md` 和 `../HANDOFF_R3.md`；R4 的本地测试结果与限制见 `../R4_OPTIMIZATION.md`。
+
 ## 好作品
 
 ### 使用条件与输入
@@ -16,28 +18,26 @@
 
 ### 方法与输出
 
-1. `ppt_foundation.py inspect` 建立材料索引、全文提取和早期 contract-safe partial 结果。
-2. Agent 独立阅读全文，先写证据清单，再设计问题—方法—结果—限制的页序。
-3. `ppt_deck.py prepare` 校验最小引文、图表编号、完整“数值＋单位”、可见变体范围和逐行表格证据，保存证据映射、讲稿和 storyboard 快照。
-4. `build` 只编辑真实 starting deck 的副本，保留 master/layout/theme/notes/特殊部件；文本、表格和线性 Unicode 公式可编辑，论文区域只作局部等比裁剪。
-5. `export` 实际生成 PDF 和全部页面 PNG；`audit` 检查语义、OOXML、可编辑对象、模板继承、字体和渲染。Agent 必须打开所有页面进行视觉审查，不能用自动几何检查代替。
-6. `finalize` 与 `validate-result --final` 要求 output 内真实文件、当前审计哈希、全部页面预览、修改记录和不确定性；无依据 complete、目录穿越或不存在文件会被拒绝。
+1. `inspect` 建立材料索引、全文提取和早期 contract-safe partial 结果；`inspect-deck` 保存实际 layout、placeholder 和归一化几何；`scaffold` 只生成不含科学答案的待填结构、真实来源哈希、页 ID、时长和安全 claim/body 区间。
+2. Agent 独立阅读原文，先写紧凑证据清单和独立 `source-coverage.json`；`check-evidence` 在分页前检查引文、物理页/XPath、来源哈希与覆盖分母，但不替代完整 `prepare`。
+3. storyboard 逐项记录 core/selective 的采用或有理由暂缓。core 定量消融必须声明指标、参照值、处理值和数据/实验条件，并在绑定内容中可见；定性消融和合法 selective 暂缓不被迫补造数值。
+4. `build` 只编辑真实 starting deck 的副本，保留 master/layout/theme/notes/特殊部件；文本、表格和线性 Unicode 公式可编辑，论文区域只作局部等比裁剪，新增正文段落继承模板首段属性。
+5. `export` 后由 `review-template` 生成 canonical 逐页审查结构；变化像素的页面必须重审。首轮完整 audit 在修复前执行，把科学、几何、公式、crop 边缘和审查结构问题合并到最多一轮真实修复。
+6. `audit` 使用实际 PDF 的 `pdftotext -layout` 独立检查公式换行，并对每个 source_crop 测量最外 1% 边带的墨迹，贴边达到阈值时报告 `geometry.crop_edge_content` 或 `geometry.crop_edge_near`；`stage-output` 确定性复制当前审计清单并生成 closing payload，`finalize` 与 `validate-result --final` 要求当前文件、哈希、全部页面预览、修改记录和不确定性。
 
 入口为 `SKILL.md`。详细 schema、命令、异常处理和最小占位示例分别在 `references/` 与 `assets/`。示例不含正式案例或预制科学答案。
 
-## 好效果
+## 已实际完成的开发验证
 
-### 已实际完成的开发验证
+- 自建 Transformer fixture：8 页 PPTX/PDF/PNG、44 条常规证据、11 项独立覆盖，最终合同通过，audit 0 errors/3 warnings；第 4 页直接显示 newstest2013 dev、base 25.8、single-head 24.9 和 no checkpoint averaging。
+- 独立 BERT 第二输入：6 页、26 条常规证据、20 项独立覆盖；三个 core 定量消融补齐直接行值与条件。一次页脚修复、两次导出后，最终 audit 0 errors/9 warnings，`validate-result --final` 通过。该脚本化复跑不作为 Agent 冷启动时间证据。
+- R3 记录：六项 R3 oracle、37 条负例和 18 项新输入定向回归通过；真实 PDF 公式 mutation 在自报视觉全 pass 时仍检出两处 `formula.wrap`。R3 的 bad-crop 自动 audit 漏检实际架构裁切；R4 新增边缘墨迹检查在同一个真实 bad-crop crop 上检出 left 边 9.9%，有效 crop 为 0.0%，详见 `../R4_OPTIMIZATION.md`。R4 本环境缺 `python-pptx`，完整 build/export/audit 端到端回归未运行，脚本改动只做了编译与可运行子集测试。
+- 本地候选通过匹配名称的结构检查：12 个 UTF-8 文本文件、无缓存或符号链接；未注册个人 Skill。
 
-本地开发样例使用公开的 Vaswani 等 Transformer v5 论文和自建 8 页 starting deck，不是组织方正式案例或模板。最终产物包括 8 页可编辑 PPTX、8 页 PDF、8 张 PNG、42 条证据记录、逐项/逐表行证据映射和讲稿。页面明确区分 base/big 配置，并保留 Table 2/摘要 41.8 与 §6.1 的 41.0 EN–FR 原文冲突。
+## 冷启动与盲审结论
 
-- 最终审计：0 error；保留字体替代、目标 Microsoft 365 未验证、非人类审查 3 个 warning。
-- 反向矩阵：37 条实际命令均符合预期，覆盖错图/错表/错行数值、短单位、错实体、缺失变体、过度表述、讲稿复制、约束不符、默认模板、特殊部件丢失、加密 PDF、路径穿越和无依据 complete 等。
-- 全新 input/work/output 目录复跑：8 个阶段全部 exit 0，约 52 秒；8 张 PNG 与已审查页面哈希一致，最终 `result.json` 通过严格校验。
-- 最终独立只读复核：无 critical/major blocker；仍为 partial，不构成目标 Office 或人类审查认证。
+第一轮 R3.0 配对中，baseline 首个全稿 598 秒但未在截止前完成最终合同；R3 首个全稿 601 秒、897 秒停止、final validate exit 1。随机独立盲审中双方均无 critical/major，两个既往科学 major 消失，但相对偏好 baseline；该科学结果不能抵消 R3 的合同失败。
 
-### 对照结果与未证明的增益
+第二轮 R3.1 配对中，baseline 首个全稿 472 秒、866 秒最终校验通过；R3.1 首个全稿 844 秒，900 秒截止时未执行 audit/finalize/final validate。随机独立盲审解盲后，baseline 为 0 critical/0 major/3 minor，R3.1 为 0 critical/3 major/2 minor。R3.1 的封面残留提示文字、S05/S06 表格可读性不足以及未完成交付合同构成新 major。
 
-完成了一次同论文、同模板、同听众/时长/页数/渲染器的无 Skill／有 Skill 对照，并由未参与生成的审查者实际查看双方共 16 页。盲评认为无 Skill 条件整体更强；有 Skill 条件暴露了 base 标识、消融覆盖、辅助定位和公式换行问题。双方实际耗时分别为 1502.674 秒和 1450.46 秒，均超过 900 秒，因此本次对照**没有证明质量或效率增益**。
-
-据此增加了 `scope_terms` 可见范围校验、空 claim 清理、消融/方法子组件覆盖决策和公式换行审查规则，并完成上述 37 条负例与干净复跑。对照后修订版尚未重新执行完整 A/B，不宣称这些修订已经带来相对质量或效率提升。平台固定案例的结果只能由正式评测给出。
+两轮模型请求数均无法由子会话接口核验，保留 `null`。本地测试不预测平台得分；当前 R3.1 不进入提交评审。既有 Attempt `163260` 不属于本轮，未对其状态作新声明。

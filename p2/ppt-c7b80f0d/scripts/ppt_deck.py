@@ -39,6 +39,9 @@ it; it does not invent scientific content.  The structure is::
     "sources": {
       "source_id": {"path": "paper.pdf or paper.xml", "sha256": "64 hex"}
     },
+    "source_coverage": {"path": "independent-coverage.json", "sha256": "64 hex"},
+    "coverage_deferrals": [{"coverage_id": "...", "reason_code": "...",
+                            "reason": "...", "impact": "..."}],
     "evidence_inventory": [{
       "evidence_id": "...", "source_id": "...",
       "classification": "paper_method|paper_result|other_work|schematic|limitation|metadata|unreported",
@@ -66,6 +69,8 @@ it; it does not invent scientific content.  The structure is::
         "limitation": "...", "box": [0.1, 0.3, 0.8, 0.5],
         "text": "editable text or a linear Unicode formula"
       }],
+      "coverage_adoptions": [{"coverage_id": "...", "content_ids": ["..."],
+                              "visible_scope_terms": ["..."]}],
       "notes": [{"note_id": "...", "text": "...", "evidence_ids": ["..."]}],
       "audience_fit": "...",
       "slots": {
@@ -98,19 +103,28 @@ bound minimal quotes and structural labels (cover/page-number-only exceptions).
 Each editable-table row requires row_evidence_ids; source-faithful text cells,
 entities, attribution, numbers and measurements are checked against that row.
 Optional evidence scope_terms must appear in every bound content item, preventing
-base/big or dataset scope from surviving only in metadata.  manual_verified
-tables are recorded as not independently text-rechecked.
+base/big or dataset scope from surviving only in metadata.  A separate hash-bound
+source_coverage file supplies the independent experiment/ablation/variant/method
+denominator; every item receives exactly one visible adoption or scoped deferral.
+manual_verified tables are recorded as not independently text-rechecked.
 
 prepare validates everything before atomically writing output/evidence-map.json,
-output/speaker-notes.md and output/storyboard.snapshot.json.  It never waits for
+output/speaker-notes.md, output/storyboard.snapshot.json and the independent
+source-coverage.snapshot.json.  It never waits for
 PPT creation.  build also performs prepare first, loads Presentation(deck), edits
 only requested slots plus new claim/visual objects, writes notes through
 notes_text_frame, saves beside the destination and uses os.replace.  source_crop
 renders one physical page with pdftoppm, crops normalized [left,top,right,bottom]
 with Pillow, rejects a whole-page crop, and uses aspect-preserving contain.
+Every fresh crop is measured for dark ink inside a 1% edge band; audit raises
+geometry.crop_edge_content when ink reaches an edge (>=5% of the band) and
+geometry.crop_edge_near from 1%, because a tight crop can cut a figure, axis or
+table row.  The measurement is a deterministic heuristic, not completeness proof.
 Editable tables require evidence and text_table or manual_verified; bitmap_only
 and generated curves/charts are deliberately unsupported.  editable_text is real
 text; formulas are linear editable Unicode text, not native OMML equation objects.
+Explicit operator-final line breaks fail during prepare; audit also checks actual
+PDF layout text from pdftotext for automatic formula wrapping.
 
 export really invokes headless soffice and pdftoppm and records commands, exit
 codes, timestamps, versions, stdout/stderr and hashes in work/deck-export.json.
@@ -128,7 +142,7 @@ Optional visual-review JSON (one entry per current rendered page)::
    "slides": [{"slide_id": "...", "viewed": true,
      "png_sha256": "current PNG SHA-256",
      "checks": {"overflow": "pass", "overlap": "pass", "crop": "pass",
-       "legend": "pass", "fonts": "pass", "master": "pass", "notes": "pass"}}]}
+       "legend": "pass", "fonts": "pass", "master": "pass", "notes": "pass", "formula_wrap": "pass"}}]}
 
 A check may instead be {"checked": true, "status": "pass|not_applicable"}.
 Human review is reported as declared evidence, not independently authenticated.
@@ -159,8 +173,10 @@ import time
 import unicodedata
 import zipfile
 
+import ppt_coverage
 
-SCRIPT_VERSION = "1.0.0"
+
+SCRIPT_VERSION = "3.2.0"
 PPTX_VERSION = "1.0.2"
 TIMING_BASIS = "planning_estimate_not_rehearsed"
 CLASSIFICATIONS = {
@@ -176,7 +192,11 @@ GENERATED_PREFIX = "PPT_DECK_"
 VISUAL_PREFIX = GENERATED_PREFIX + "VISUAL::"
 CAPTION_PREFIX = GENERATED_PREFIX + "CAPTION::"
 CLAIM_PREFIX = GENERATED_PREFIX + "CLAIM::"
-REVIEW_CHECKS = ("overflow", "overlap", "crop", "legend", "fonts", "master", "notes")
+REVIEW_CHECKS = ("overflow", "overlap", "crop", "legend", "fonts", "master", "notes", "formula_wrap")
+CROP_EDGE_BAND_RATIO = 0.01
+CROP_EDGE_INK_LEVEL = 200
+CROP_EDGE_WARN_FRACTION = 0.01
+CROP_EDGE_ERROR_FRACTION = 0.05
 NUMBER_RE = re.compile(
     r"(?<![\w.])[-+\u2212]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?"
 )
@@ -484,10 +504,11 @@ def extract_case_constraints(case):
     return result
 
 
-def validate_structure(sb, case, case_path):
+def validate_structure(sb, case, case_path, additional_evidence_ids=()):
     if not isinstance(sb, dict):
         raise DeckError("storyboard must be a JSON object")
-    for key in ("schema_version", "case_id", "frozen", "sources", "evidence_inventory", "slides"):
+    for key in ("schema_version", "case_id", "frozen", "sources", "source_coverage",
+                "coverage_deferrals", "evidence_inventory", "slides"):
         if key not in sb:
             raise DeckError("storyboard missing required key: %s" % key)
     if not isinstance(sb["schema_version"], str) or not sb["schema_version"].strip():
@@ -571,6 +592,7 @@ def validate_structure(sb, case, case_path):
     missing_topics = REQUIRED_TOPICS - inventory_topics
     if missing_topics:
         raise DeckError("evidence inventory does not cover topics: %s" % ", ".join(sorted(missing_topics)))
+    evidence_ids.update(additional_evidence_ids)
 
     slides = sb["slides"]
     if not isinstance(slides, list) or len(slides) != frozen["slide_count"]:
@@ -842,9 +864,13 @@ class EvidenceResolver:
         if not number_part:
             return False
         if kind == "figure":
-            pattern = r"(?i)(?<![A-Za-z])(?:figures?|figs?\.?|图)\s*" + re.escape(number_part) + r"(?![A-Za-z0-9.])"
+            # A sentence-final period is valid punctuation, but a decimal suffix
+            # such as the .1 in Table 6.1 must not be mistaken for Table 6.
+            pattern = (r"(?i)(?<![A-Za-z])(?:figures?|figs?\.?|图)\s*" + re.escape(number_part) +
+                       r"(?![A-Za-z0-9]|\.\d)")
         else:
-            pattern = r"(?i)(?<![A-Za-z])(?:tables?|表)\s*" + re.escape(number_part) + r"(?![A-Za-z0-9.])"
+            pattern = (r"(?i)(?<![A-Za-z])(?:tables?|表)\s*" + re.escape(number_part) +
+                       r"(?![A-Za-z0-9]|\.\d)")
         return bool(re.search(pattern, normalize_text(text)))
 
     def resolve_evidence(self, evidence):
@@ -895,8 +921,8 @@ class EvidenceResolver:
             self.issues.error("evidence.invalid", str(exc), evidence_id=evidence_id, source_id=source_id)
         return result
 
-    def validate_all(self):
-        for evidence in self.sb["evidence_inventory"]:
+    def validate_all(self, extra_evidence=()):
+        for evidence in list(self.sb["evidence_inventory"]) + list(extra_evidence):
             self.resolve_evidence(evidence)
         return self.results
 
@@ -951,8 +977,28 @@ def reference_numbers(text, kind):
     return [match.group(1).upper() for match in pattern.finditer(text)]
 
 
+NEGATED_STRONG_RES = (
+    re.compile(
+        r"\b(?:not|never|no|without|cannot|can\s+not|could\s+not|does\s+not|do\s+not|"
+        r"did\s+not|is\s+not|are\s+not|was\s+not|were\s+not|fails?\s+to)\b"
+        r"(?:\s+(?:a|an|the|any|universal|general|strict|strictly|necessarily|fully|directly|"
+        r"independently|causally))*\s*"
+        r"(?:guarantee(?:s|d)?|ensures?|prove(?:s|d|n)?|proof|demonstrate(?:s|d)?|"
+        r"caus(?:e|es|ed|ing|al|ality)|lead(?:s)?\s+to|result(?:s)?\s+in)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:不|未|无|并非|不能|无法|并未)(?:是|为|构成|意味着|代表|普遍|一般|充分|直接|严格){0,4}"
+               r"(?:证明|证实|确证|保证|确保|担保|导致|因果关系|必然引起)"),
+)
+
+
 def strong_categories(text):
     normalized = unicodedata.normalize("NFKC", text).lower()
+    # Explicitly negated limitations ("not a guarantee", "does not prove")
+    # must not be reclassified as positive proof/guarantee claims.  Other strong
+    # statements in the same text remain visible to the checks below.
+    for pattern in NEGATED_STRONG_RES:
+        normalized = pattern.sub(" ", normalized)
     categories = set()
     patterns = {
         "causal": (r"\b(?:caus(?:e|es|ed|ing|al|ality)|lead(?:s)? to|result(?:s)? in)\b", "导致", "因果关系", "必然引起"),
@@ -991,8 +1037,36 @@ def check_copying(note_texts, visible_texts, slide_id, issues):
                          slide_id=slide_id)
 
 
-def validate_semantics(sb, resolver, issues):
-    evidence_by_id = {e["evidence_id"]: e for e in sb["evidence_inventory"]}
+FORMULA_TRAILING_RE = re.compile(r"(?:/|=|\+|\u2212|×|·|\^)\s*$")
+FORMULA_HINT_RE = re.compile(
+    r"(?:[=√∑∏±≤≥≠]|\b(?:softmax|attention|layernorm|ffn)\s*\(|\bO\s*\()",
+    re.IGNORECASE,
+)
+
+
+def formula_wrap_error(line):
+    """Detect an operator-final visual line in formula-like editable text."""
+    stripped = str(line).strip()
+    match = FORMULA_TRAILING_RE.search(stripped)
+    if not match:
+        return False
+    prefix = stripped[:match.start()].rstrip()
+    if not prefix:
+        return False
+    if FORMULA_HINT_RE.search(prefix):
+        return True
+    # Also catch short variable expressions such as "d_model /" without
+    # treating an ordinary English line ending in a slash as a formula.
+    return bool(re.fullmatch(r"[A-Za-zΑ-Ωα-ω0-9_₀-₉ᵀᵏᵥˢ]+(?:\s*[()\-+]\s*[A-Za-zΑ-Ωα-ω0-9_₀-₉ᵀᵏᵥˢ]+)*", prefix))
+
+
+def explicit_formula_wrap(text):
+    lines = str(text).splitlines()
+    return any(formula_wrap_error(line) for line in lines[:-1])
+
+
+def validate_semantics(sb, resolver, issues, coverage_items=()):
+    evidence_by_id = {e["evidence_id"]: e for e in list(sb["evidence_inventory"]) + list(coverage_items)}
     for slide in sb["slides"]:
         slide_id = slide["slide_id"]
         records = [
@@ -1021,10 +1095,13 @@ def validate_semantics(sb, resolver, issues):
                 resolver.results[eid].get("minimal_quote") or ""
                 for eid in evidence_ids if eid in resolver.results
             )
-            visible_normalized = normalize_text(text).lower()
+            if explicit_formula_wrap(text):
+                issues.error("formula.explicit_wrap",
+                             "%s contains an explicit line break immediately after a formula operator" % label,
+                             slide_id=slide_id, item_id=item_id)
             for eid in evidence_ids:
                 for term in evidence_by_id[eid].get("scope_terms", []):
-                    if normalize_text(term).lower() not in visible_normalized:
+                    if not ppt_coverage.term_visible(term, text):
                         issues.error("evidence.scope_mismatch",
                                      "%s omits required visible scope label %r from bound evidence %s" %
                                      (label, term, eid), slide_id=slide_id, item_id=item_id,
@@ -1196,7 +1273,14 @@ def validate_storyboard(storyboard_path, input_dir, case_path):
             case = read_json_object(candidate, "case")
         elif str(case_path) != "/input/case.json":
             raise DeckError("explicit case file not found: %s" % candidate)
-    settings = validate_structure(sb, case, case_path)
+    try:
+        coverage = ppt_coverage.load_source_coverage(sb, storyboard_path, case)
+    except ppt_coverage.CoverageError as exc:
+        raise DeckError(str(exc)) from exc
+    settings = validate_structure(
+        sb, case, case_path,
+        additional_evidence_ids={item["evidence_id"] for item in coverage["items"]},
+    )
     issues = Issues()
     durations = sum(float(slide["duration_seconds"]) for slide in sb["slides"])
     if durations > settings["total_seconds"] + 1e-6:
@@ -1206,10 +1290,12 @@ def validate_storyboard(storyboard_path, input_dir, case_path):
         issues.warning("timing.underuse", "planned durations %.3fs are below 75%% of frozen total %.3fs" %
                        (durations, settings["total_seconds"]))
     resolver = EvidenceResolver(sb, storyboard_path, input_dir, case_path, case, issues)
-    resolver.validate_all()
-    validate_semantics(sb, resolver, issues)
+    resolver.validate_all(coverage["items"])
+    coverage_decisions = ppt_coverage.validate_coverage_plan(sb, coverage, resolver, issues)
+    validate_semantics(sb, resolver, issues, coverage["items"])
     return {
         "storyboard": sb, "storyboard_path": storyboard_path.resolve(),
+        "coverage": coverage, "coverage_decisions": coverage_decisions,
         "storyboard_sha256": sha256_file(storyboard_path),
         "case": case, "case_path": case_path,
         "case_sha256": sha256_file(case_path) if case_path and Path(case_path).is_file() else None,
@@ -1220,6 +1306,15 @@ def validate_storyboard(storyboard_path, input_dir, case_path):
 
 def public_evidence(result):
     return {key: copy.deepcopy(value) for key, value in result.items() if key != "locator_text"}
+
+
+def public_coverage_item(item, resolver):
+    return {
+        "coverage_id": item["coverage_id"], "kind": item["kind"],
+        "requirement": item["requirement"], "label": item["label"],
+        "source_asset": copy.deepcopy(item["source_asset"]),
+        "evidence": public_evidence(resolver.results[item["evidence_id"]]),
+    }
 
 
 def build_prepare_documents(context, output_dir):
@@ -1261,10 +1356,24 @@ def build_prepare_documents(context, output_dir):
             })
         for note in slide["notes"]:
             add_entry("note", note["note_id"], note["text"], note["evidence_ids"])
+        coverage_adoptions = []
+        for adoption in slide.get("coverage_adoptions", []):
+            item = context["coverage"]["by_id"].get(adoption.get("coverage_id"))
+            if item is None:
+                continue
+            coverage_adoptions.append({
+                "coverage_id": item["coverage_id"], "kind": item["kind"],
+                "requirement": item["requirement"], "label": item["label"],
+                "content_ids": copy.deepcopy(adoption.get("content_ids", [])),
+                "visible_scope_terms": copy.deepcopy(adoption.get("visible_scope_terms", [])),
+                "source_asset": copy.deepcopy(item["source_asset"]),
+                "evidence": public_evidence(resolver.results[item["evidence_id"]]),
+            })
         slides_map.append({
             "slide_id": slide["slide_id"], "narrative_role": slide["narrative_role"],
             "layout": slide["layout"], "duration_seconds": slide["duration_seconds"],
-            "audience_fit": copy.deepcopy(slide["audience_fit"]), "items": entries,
+            "audience_fit": copy.deepcopy(slide["audience_fit"]),
+            "coverage_adoptions": coverage_adoptions, "items": entries,
         })
         notes_lines.extend(("## %s — %s" % (slide["slide_id"], slide["title"]), ""))
         for note in slide["notes"]:
@@ -1279,6 +1388,15 @@ def build_prepare_documents(context, output_dir):
         "validation_status": "partial" if context["issues"].warnings else "validated",
         "warnings": copy.deepcopy(context["issues"].warnings),
         "sources": copy.deepcopy(resolver.source_records), "slides": slides_map,
+        "source_coverage": {
+            "path": str(context["coverage"]["path"]),
+            "sha256": context["coverage"]["sha256"],
+            "search_scope": copy.deepcopy(context["coverage"]["document"]["search_scope"]),
+            "absent_category_rationale": copy.deepcopy(context["coverage"]["document"].get("absent_category_rationale", {})),
+            "summary": ppt_coverage.coverage_summary(context["coverage"], context["coverage_decisions"]),
+            "items": [public_coverage_item(item, resolver) for item in context["coverage"]["items"]],
+            "deferrals": copy.deepcopy(context["storyboard"].get("coverage_deferrals", [])),
+        },
     }
     return evidence_map, "\n".join(notes_lines).rstrip() + "\n"
 
@@ -1291,17 +1409,275 @@ def prepare_outputs(context, output_dir):
     atomic_json(output_dir / "evidence-map.json", evidence_map)
     atomic_text(output_dir / "speaker-notes.md", notes)
     atomic_json(output_dir / "storyboard.snapshot.json", context["storyboard"])
+    atomic_json(output_dir / "source-coverage.snapshot.json", context["coverage"]["document"])
     return evidence_map
 
 
 def command_prepare(args):
     context = validate_storyboard(args.storyboard, args.input, args.case)
     evidence_map = prepare_outputs(context, args.output)
-    print("prepare complete: slides=%d evidence=%d warnings=%d output=%s" % (
+    print("prepare complete: slides=%d evidence=%d coverage=%d warnings=%d output=%s" % (
         len(context["storyboard"]["slides"]), len(context["storyboard"]["evidence_inventory"]),
-        len(context["issues"].warnings), Path(args.output) / "evidence-map.json"))
+        len(context["coverage"]["items"]), len(context["issues"].warnings),
+        Path(args.output) / "evidence-map.json"))
     if evidence_map["validation_status"] == "partial":
         print("prepare status is partial because warnings were recorded")
+    return 0
+
+
+def validate_evidence_prefix(sb, case):
+    """Validate only source declarations and the general evidence inventory."""
+    if not isinstance(sb, dict):
+        raise DeckError("evidence preflight input must be a JSON object")
+    for key in ("case_id", "sources", "evidence_inventory", "source_coverage"):
+        if key not in sb:
+            raise DeckError("evidence preflight missing required key: %s" % key)
+    if not is_nonempty(sb["case_id"]):
+        raise DeckError("evidence preflight case_id must be non-empty")
+    if isinstance(case, dict) and case.get("case_id") not in (None, sb["case_id"]):
+        raise DeckError("evidence preflight case_id differs from case.json")
+    sources = sb["sources"]
+    if not isinstance(sources, dict) or not sources:
+        raise DeckError("evidence preflight sources must be a non-empty object")
+    for source_id, source in sources.items():
+        if not valid_id(source_id) or not isinstance(source, dict):
+            raise DeckError("invalid preflight source_id or source record: %r" % source_id)
+        if not is_nonempty(source.get("path")) or not re.fullmatch(r"[0-9a-fA-F]{64}", str(source.get("sha256", ""))):
+            raise DeckError("preflight source %s needs path and a 64-hex sha256" % source_id)
+    inventory = sb["evidence_inventory"]
+    if not isinstance(inventory, list) or not inventory:
+        raise DeckError("evidence preflight evidence_inventory must be non-empty")
+    evidence_ids, topics = set(), set()
+    for index, evidence in enumerate(inventory):
+        label = "evidence_inventory[%d]" % index
+        if not isinstance(evidence, dict) or not valid_id(evidence.get("evidence_id")):
+            raise DeckError("%s needs a safe evidence_id" % label)
+        evidence_id = evidence["evidence_id"]
+        if evidence_id in evidence_ids:
+            raise DeckError("duplicate preflight evidence_id: %s" % evidence_id)
+        evidence_ids.add(evidence_id)
+        if evidence.get("source_id") not in sources:
+            raise DeckError("preflight %s references unknown source_id" % evidence_id)
+        if evidence.get("classification") not in CLASSIFICATIONS or evidence.get("topic") not in TOPICS:
+            raise DeckError("preflight %s has invalid classification or topic" % evidence_id)
+        topics.add(evidence["topic"])
+        if evidence["classification"] != "unreported" and not is_nonempty(evidence.get("quote")):
+            raise DeckError("preflight %s needs a minimal exact quote" % evidence_id)
+        if len(str(evidence.get("quote", ""))) > 1200:
+            raise DeckError("preflight %s quote exceeds 1200 characters" % evidence_id)
+        if evidence.get("pdf_page") is not None and (isinstance(evidence["pdf_page"], bool) or not isinstance(evidence["pdf_page"], int) or evidence["pdf_page"] < 1):
+            raise DeckError("preflight %s pdf_page must be one-based and positive" % evidence_id)
+        if "scope_terms" in evidence:
+            terms = evidence["scope_terms"]
+            if not isinstance(terms, list) or not terms or any(not is_nonempty(term) for term in terms):
+                raise DeckError("preflight %s scope_terms must be a non-empty array of visible labels" % evidence_id)
+    missing = REQUIRED_TOPICS - topics
+    if missing:
+        raise DeckError("preflight evidence inventory does not cover topics: %s" % ", ".join(sorted(missing)))
+
+
+def command_check_evidence(args):
+    """Validate evidence and independent coverage before any slide plan exists."""
+    report_path = Path(args.work) / "evidence-preflight.json"
+    sb = read_json_object(args.storyboard, "evidence preflight")
+    case = read_json_object(args.case, "case") if args.case and Path(args.case).is_file() else None
+    if args.case and case is None and str(args.case) != "/input/case.json":
+        raise DeckError("explicit case file not found: %s" % args.case)
+    issues = Issues()
+    coverage = None
+    try:
+        validate_evidence_prefix(sb, case)
+        coverage = ppt_coverage.load_source_coverage(sb, args.storyboard, case)
+    except (DeckError, ppt_coverage.CoverageError) as exc:
+        issues.error("evidence.preflight_structure", str(exc))
+    if coverage is not None:
+        resolver = EvidenceResolver(sb, args.storyboard, args.input, args.case, case, issues)
+        resolver.validate_all(coverage["items"])
+    else:
+        resolver = None
+    report = {
+        "schema_version": "1.0", "created_at": utc_now(),
+        "status": "failed" if issues.errors else "validated",
+        "case_id": sb.get("case_id"), "slides_validated": False,
+        "evidence_count": len(sb.get("evidence_inventory", [])) if isinstance(sb.get("evidence_inventory"), list) else 0,
+        "coverage_count": len(coverage["items"]) if coverage else 0,
+        "errors": issues.errors, "warnings": issues.warnings,
+        "evidence": [public_evidence(value) for value in resolver.results.values()] if resolver else [],
+        "scope": "source hashes, evidence syntax, exact locators and independent inventory only; slide semantics still require prepare",
+    }
+    atomic_json(report_path, report)
+    issues.raise_if_errors("evidence preflight")
+    print("evidence preflight complete: evidence=%d coverage=%d report=%s" % (
+        report["evidence_count"], report["coverage_count"], report_path))
+    return 0
+
+
+def command_scaffold(args):
+    """Write non-answer-bearing JSON scaffolds from actual case/input/deck records."""
+    work = Path(args.work)
+    case = read_json_object(args.case, "case")
+    index = read_json_object(work / "source-index.json", "source index")
+    inspection = read_json_object(work / "deck-inspection.json", "deck inspection")
+    constraints = extract_case_constraints(case)
+    for key in ("audience", "total_minutes", "slide_count", "target_software"):
+        if key not in constraints:
+            raise DeckError("scaffold requires explicit case constraint %s; resolve it in case.json first" % key)
+    slide_count = constraints["slide_count"]
+    inspected_slides = inspection.get("slides", [])
+    if len(inspected_slides) < slide_count:
+        raise DeckError("deck inspection has %d slides, fewer than required %d" % (len(inspected_slides), slide_count))
+    sources = {}
+    pdf_number = xml_number = 0
+    for record in index.get("files", []):
+        kind = record.get("type")
+        if kind not in ("pdf", "xml") or record.get("status") != "extracted" or record.get("encrypted"):
+            continue
+        if kind == "pdf":
+            pdf_number += 1
+            alias = "paper" if pdf_number == 1 else "paper_%d" % pdf_number
+        else:
+            xml_number += 1
+            alias = "xml" if xml_number == 1 else "xml_%d" % xml_number
+        sources[alias] = {"path": record["path"], "sha256": record["sha256"]}
+    if not sources:
+        raise DeckError("scaffold found no extracted, unencrypted PDF/XML evidence source")
+    total_seconds = int(round(float(constraints["total_minutes"]) * 60))
+    base_duration, extra = divmod(total_seconds, slide_count)
+    if base_duration < 1:
+        raise DeckError("scaffold duration per slide would be below one second")
+    slides = []
+    for index_in_deck in range(slide_count):
+        inspected = inspected_slides[index_in_deck]
+        slide_id = "S%02d" % (index_in_deck + 1)
+        if index_in_deck == 0:
+            role = "cover"
+        elif index_in_deck == slide_count - 1:
+            role = "limitation"
+        elif index_in_deck == 1:
+            role = "problem"
+        elif index_in_deck == 2:
+            role = "method"
+        else:
+            role = "result"
+        shapes = inspected.get("shapes", [])
+        title_shape = next((shape for shape in shapes
+                            if "TITLE" in str(shape.get("placeholder_type", "")).upper()), None)
+        body_words = ("BODY", "OBJECT", "SUBTITLE") if role == "cover" else ("BODY", "OBJECT")
+        body_shape = next((shape for shape in shapes
+                           if title_shape is not None and shape.get("placeholder_idx") != title_shape.get("placeholder_idx") and
+                           any(word in str(shape.get("placeholder_type", "")).upper() for word in body_words)), None)
+        slots = {}
+        if title_shape is not None:
+            slots["title"] = {"placeholder_idx": title_shape["placeholder_idx"], "box": title_shape["box"]}
+        if body_shape is not None:
+            slots["body"] = {"placeholder_idx": body_shape["placeholder_idx"]}
+        if role != "cover" and title_shape is not None and body_shape is not None:
+            title_box, body_box = title_shape["box"], body_shape["box"]
+            claim_top = round(title_box[1] + title_box[3] + 0.01, 6)
+            body_bottom = body_box[1] + body_box[3]
+            # Preserve at least 25% slide height for body and 2% gaps around claim.
+            available_claim = body_bottom - claim_top - 0.02 - 0.25
+            claim_height = round(min(0.09, available_claim), 6)
+            if claim_height >= 0.055:
+                new_body_top = round(claim_top + claim_height + 0.02, 6)
+                slots["claim"] = {"box": [body_box[0], claim_top, body_box[2], claim_height]}
+                slots["body"]["box"] = [body_box[0], new_body_top, body_box[2],
+                                        round(body_bottom - new_body_top, 6)]
+        slides.append({
+            "slide_id": slide_id, "layout": inspected["layout"], "narrative_role": role,
+            "title": "REPLACE_WITH_SOURCE_BOUND_TITLE",
+            "title_evidence_ids": ["REPLACE_EVIDENCE_ID"],
+            "claim": "" if role == "cover" else "REPLACE_WITH_ONE_SCOPED_CLAIM",
+            "claim_evidence_ids": ["REPLACE_EVIDENCE_ID"],
+            "duration_seconds": base_duration + (1 if index_in_deck < extra else 0),
+            "items": [] if role == "cover" else [{
+                "item_id": slide_id + "-I01", "role": role,
+                "text": "REPLACE_WITH_SOURCE_BOUND_VISIBLE_CONTENT",
+                "evidence_ids": ["REPLACE_EVIDENCE_ID"], "level": 0,
+            }],
+            "visuals": [], "coverage_adoptions": [],
+            "notes": [{"note_id": slide_id + "-N01",
+                       "text": "REPLACE_WITH_NON_DUPLICATIVE_SOURCE_BOUND_SPEAKER_NOTE",
+                       "evidence_ids": ["REPLACE_EVIDENCE_ID"]}],
+            "audience_fit": "REPLACE_WITH_REASON_FOR_THE_ACTUAL_FROZEN_AUDIENCE",
+            "slots": slots,
+        })
+    storyboard = {
+        "schema_version": "1.0", "case_id": case["case_id"],
+        "frozen": {
+            "audience": constraints["audience"], "total_minutes": constraints["total_minutes"],
+            "slide_count": slide_count, "timing_basis": TIMING_BASIS,
+            "target_software": constraints["target_software"],
+            "constraint_sources": ["case.json#/audience", "case.json#/total_minutes",
+                                   "case.json#/slide_count", "case.json#/target_software"],
+        },
+        "sources": sources,
+        "source_coverage": {"path": "source-coverage.json", "sha256": "0" * 64},
+        "coverage_deferrals": [], "evidence_inventory": [], "slides": slides,
+        "allow_slide_add_remove": False,
+    }
+    coverage = {
+        "schema_version": "1.0", "case_id": case["case_id"],
+        "search_scope": {
+            "method": "REPLACE_WITH_ACTUAL_BOUNDED_FULL_SOURCE_READING_METHOD",
+            "sources_reviewed": "REPLACE_WITH_ACTUAL_SOURCE_AND_REVIEWED_PAGE_FIGURE_TABLE_SCOPE",
+        },
+        "items": [],
+        "absent_category_rationale": {},
+    }
+    storyboard_path = work / "storyboard.scaffold.json"
+    coverage_path = work / "source-coverage.scaffold.json"
+    atomic_json(storyboard_path, storyboard)
+    atomic_json(coverage_path, coverage)
+    report = {
+        "schema_version": "1.0", "created_at": utc_now(), "status": "requires_source_derived_content",
+        "case_id": case["case_id"], "storyboard_scaffold": str(storyboard_path),
+        "source_coverage_scaffold": str(coverage_path), "slide_count": slide_count,
+        "sources": sources, "starting_deck_sha256": inspection.get("sha256"),
+        "warning": "Not valid input to prepare: replace every placeholder, populate independent evidence/coverage, and update the actual coverage SHA-256.",
+    }
+    atomic_json(work / "scaffold-report.json", report)
+    print("scaffolds written: slides=%d sources=%d; content is intentionally unvalidated" % (slide_count, len(sources)))
+    print("storyboard=%s" % storyboard_path)
+    print("coverage=%s" % coverage_path)
+    return 0
+
+
+def command_review_template(args):
+    """Create or hash-refresh the canonical per-page visual-review structure."""
+    work = Path(args.work)
+    storyboard = read_json_object(args.storyboard, "storyboard")
+    export = read_json_object(work / "deck-export.json", "deck export")
+    pngs = export.get("pngs", [])
+    slides = storyboard.get("slides", [])
+    if len(pngs) != len(slides) or not slides:
+        raise DeckError("review template needs one exported PNG per storyboard slide")
+    path = work / "visual-review.json"
+    previous = {}
+    review = {"review_type": "agent_visual", "reviewer": None, "reviewed_at": None,
+              "method": "PENDING: open every current PNG, then record actual viewed/checks and completion time."}
+    if path.is_file():
+        old = read_json_object(path, "existing visual review")
+        previous = {entry.get("slide_id"): entry for entry in old.get("slides", []) if isinstance(entry, dict)}
+        for key in ("review_type", "reviewer", "reviewed_at", "method"):
+            if key in old:
+                review[key] = old[key]
+    entries = []
+    reset = 0
+    for slide, png in zip(slides, pngs):
+        slide_id = slide["slide_id"]
+        old = previous.get(slide_id, {})
+        unchanged = old.get("png_sha256") == png["sha256"]
+        checks = copy.deepcopy(old.get("checks", {})) if unchanged else {key: "pending" for key in REVIEW_CHECKS}
+        viewed = old.get("viewed") is True if unchanged else False
+        if not unchanged:
+            reset += 1
+        entries.append({"slide_id": slide_id, "viewed": viewed, "png": png["file"],
+                        "png_sha256": png["sha256"], "checks": checks})
+    review["slides"] = entries
+    atomic_json(path, review)
+    print("visual review template=%s pages=%d reset_or_new=%d" % (path, len(entries), reset))
+    print("Open every current PNG; set viewed=true, checks to pass/not_applicable, reviewer and reviewed_at only after actual review.")
     return 0
 
 
@@ -1389,8 +1765,16 @@ def set_bullets(shape, items, bullets=True):
     frame = shape.text_frame
     frame.clear()
     frame.word_wrap = True
+    # clear() retains paragraph-level default character properties on the first
+    # paragraph.  Added paragraphs otherwise fall back to the master's potentially
+    # much larger defaults.  Clone those existing template properties rather than
+    # imposing a font family or size; level and bullet style remain item-specific.
+    first_p_pr = frame.paragraphs[0]._p.pPr
+    inherited_p_pr = copy.deepcopy(first_p_pr) if first_p_pr is not None else None
     for index, item in enumerate(items):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+        if index and inherited_p_pr is not None:
+            paragraph._p.insert(0, copy.deepcopy(inherited_p_pr))
         paragraph.text = item["text"]
         paragraph.level = item.get("level", 0)
         p_pr = paragraph._p.get_or_add_pPr()
@@ -1516,6 +1900,69 @@ def add_caption(slide, visual, box, prs, util):
     return caption_shape, image_box
 
 
+def crop_edge_metrics(image_path):
+    """Measure ink touching each crop edge with Pillow only.
+
+    A crop that still shows a figure/table inside its frame normally leaves a
+    small blank margin.  Dark pixels in the outer 1% band are a deterministic
+    signal that content may have been cut off by the crop rectangle.  This is a
+    heuristic and never proves that a figure is complete.
+    """
+    Image = require_pillow()
+    with Image.open(image_path) as image:
+        image.load()
+        luminance = image.convert("L")
+        width, height = luminance.size
+        band = max(1, int(round(min(width, height) * CROP_EDGE_BAND_RATIO)))
+        pixels = luminance.load()
+
+        def column_fraction(x_positions, y_positions):
+            total = 0
+            ink = 0
+            for y in y_positions:
+                for x in x_positions:
+                    total += 1
+                    if pixels[x, y] < CROP_EDGE_INK_LEVEL:
+                        ink += 1
+            return ink / max(1, total)
+
+        fractions = {
+            "top": column_fraction(range(width), range(band)),
+            "bottom": column_fraction(range(width), range(height - band, height)),
+            "left": column_fraction(range(band), range(height)),
+            "right": column_fraction(range(width - band, width), range(height)),
+        }
+    return {
+        "image_size": [width, height],
+        "band_pixels": band,
+        "ink_level": CROP_EDGE_INK_LEVEL,
+        "ink_fraction": {edge: round(value, 4) for edge, value in fractions.items()},
+    }
+
+
+def evaluate_crop_edges(metrics, slide_id, visual_id, issues):
+    """Raise deterministic audit findings from crop_edge_metrics output."""
+    fractions = metrics.get("ink_fraction", {}) if isinstance(metrics, dict) else {}
+    severe = sorted(edge for edge, value in fractions.items() if value >= CROP_EDGE_ERROR_FRACTION)
+    near = sorted(edge for edge, value in fractions.items()
+                  if CROP_EDGE_WARN_FRACTION <= value < CROP_EDGE_ERROR_FRACTION)
+    if severe:
+        issues.error("geometry.crop_edge_content",
+                     "source crop ink reaches the %s edge(s) inside the outer %dpx band (max %.1f%%); "
+                     "content may be truncated - expand the crop or choose the correct figure/table region" %
+                     (", ".join(severe), metrics.get("band_pixels", 0),
+                      100 * max(fractions[edge] for edge in severe)),
+                     slide_id=slide_id, visual_id=visual_id, edges=severe)
+    elif near:
+        issues.warning("geometry.crop_edge_near",
+                       "source crop ink is close to the %s edge(s) inside the outer %dpx band (max %.1f%%); "
+                       "confirm the figure/table is not cut off" %
+                       (", ".join(near), metrics.get("band_pixels", 0),
+                        100 * max(fractions[edge] for edge in near)),
+                       slide_id=slide_id, visual_id=visual_id, edges=near)
+    return {"severe_edges": severe, "near_edges": near}
+
+
 def render_crop(visual, source_path, work, slide_id):
     Image = require_pillow()
     executable = require_executable("pdftoppm")
@@ -1554,7 +2001,8 @@ def render_crop(visual, source_path, work, slide_id):
         record.update({"source_pdf": str(source_path), "physical_page": page,
                        "rendered_pixels": [width, height], "crop_pixels": list(pixels),
                        "cropped_pixels": list(cropped_size), "asset": str(destination),
-                       "asset_sha256": sha256_file(destination)})
+                       "asset_sha256": sha256_file(destination),
+                       "crop_edge_ink": crop_edge_metrics(destination)})
         return destination, cropped_size, record
 
 
@@ -1728,7 +2176,11 @@ def command_inspect_deck(args):
                         "placeholder_idx": shape.placeholder_format.idx if shape.is_placeholder else None,
                         "placeholder_type": str(shape.placeholder_format.type) if shape.is_placeholder else None,
                         "has_text_frame": shape.has_text_frame,
-                        "has_table": shape.has_table} for shape in slide.shapes],
+                        "has_table": shape.has_table,
+                        "box": [round(int(shape.left) / prs.slide_width, 6),
+                                round(int(shape.top) / prs.slide_height, 6),
+                                round(int(shape.width) / prs.slide_width, 6),
+                                round(int(shape.height) / prs.slide_height, 6)]} for shape in slide.shapes],
         })
     layouts = [{"master_index": mi, "layout_index": li, "master": master.name,
                 "layout": layout.name, "part": str(layout.part.partname),
@@ -1818,7 +2270,8 @@ def command_build(args):
     report = {
         "created_at": utc_now(), "deck": str(deck), "deck_sha256": original_hash,
         "pptx": str(destination), "pptx_sha256": sha256_file(destination),
-        "storyboard_sha256": context["storyboard_sha256"], "existing_slides": existing_count,
+        "storyboard_sha256": context["storyboard_sha256"],
+        "source_coverage_sha256": context["coverage"]["sha256"], "existing_slides": existing_count,
         "final_slides": desired_count, "removed": removed, "added": added,
         "operations": operations, "warnings": context["issues"].warnings,
     }
@@ -1845,7 +2298,7 @@ def command_export(args):
     require_command_success(version, "soffice version")
     commands = [version]
     tool_versions = {"soffice": (version.get("stdout") or version.get("stderr") or "").strip()}
-    for tool_name in ("pdftoppm", "pdfinfo", "pdffonts"):
+    for tool_name in ("pdftoppm", "pdfinfo", "pdffonts", "pdftotext"):
         executable = require_executable(tool_name)
         tool_version = run_process([executable, "-v"], timeout=30)
         require_command_success(tool_version, tool_name + " version")
@@ -2420,6 +2873,10 @@ def audit_presentation(original, new, context, issues, work):
                             issues.error("deck.crop_content_changed",
                                          "embedded picture is not the fresh pdftoppm/Pillow crop of the bound source page",
                                          slide_id=slide_id, visual_id=visual["visual_id"])
+                        edge_metrics = verification.get("crop_edge_ink")
+                        if edge_metrics:
+                            verification["crop_edge_review"] = evaluate_crop_edges(
+                                edge_metrics, slide_id, visual["visual_id"], issues)
                     except Exception as exc:
                         issues.error("deck.crop_unverified", "cannot independently reproduce source crop: %s: %s" %
                                      (type(exc).__name__, exc), slide_id=slide_id, visual_id=visual["visual_id"])
@@ -2496,6 +2953,30 @@ def font_substitutions(requested, pdf_fonts):
     return substitutions
 
 
+def audit_formula_layout(pdf_path, page_count, issues):
+    """Inspect actual PDF layout text for operator-final formula line wraps."""
+    executable = require_executable("pdftotext")
+    command = run_process([executable, "-layout", str(pdf_path), "-"], timeout=60)
+    report = {"command": command, "pages": []}
+    if command.get("exit_code") != 0:
+        issues.error("pdf.text_layout_failed", "pdftotext -layout failed; formula wrapping cannot be audited")
+        return report
+    pages = (command.get("stdout") or "").split("\f")
+    if pages and not pages[-1].strip():
+        pages.pop()
+    if page_count is not None and len(pages) != page_count:
+        issues.error("pdf.text_layout_pages", "pdftotext returned %d text pages, expected %d" % (len(pages), page_count))
+    for index, page in enumerate(pages, 1):
+        findings = []
+        for line in page.splitlines():
+            if formula_wrap_error(line):
+                finding = {"page": index, "line": line.strip()[:240]}
+                findings.append(finding)
+                issues.error("formula.wrap", "rendered formula line ends immediately after an operator: %s" % line.strip()[:160], page=index)
+        report["pages"].append({"page": index, "operator_final_formula_lines": findings})
+    return report
+
+
 def audit_pdf_png(args, context, presentation_report, issues):
     pypdf = require_pypdf()
     Image = require_pillow()
@@ -2552,6 +3033,7 @@ def audit_pdf_png(args, context, presentation_report, issues):
     for record in font_records:
         if record.get("embedded") != "yes":
             issues.warning("fonts.not_embedded", "PDF font %s is not embedded" % record.get("name"))
+    result["formula_layout"] = audit_formula_layout(pdf_path, page_count, issues)
 
     pngs = sorted((path for path in png_dir.glob("*.png") if path.is_file()),
                   key=lambda p: natural_key(p.name)) if png_dir.is_dir() else []
@@ -2707,6 +3189,7 @@ def audit_early_artifacts(args, context, issues):
         "evidence_map": output / "evidence-map.json",
         "speaker_notes": output / "speaker-notes.md",
         "storyboard_snapshot": output / "storyboard.snapshot.json",
+        "source_coverage_snapshot": output / "source-coverage.snapshot.json",
     }
     report = {"status": "validated", "files": {}}
     try:
@@ -2726,6 +3209,10 @@ def audit_early_artifacts(args, context, issues):
                 issues.error("prepare.snapshot_stale", "storyboard.snapshot.json differs from the audited storyboard")
         if paths["speaker_notes"].is_file() and paths["speaker_notes"].read_text(encoding="utf-8") != expected_notes:
             issues.error("prepare.speaker_notes_stale", "speaker-notes.md differs from the current storyboard notes/evidence")
+        if paths["source_coverage_snapshot"].is_file():
+            snapshot = read_json_object(paths["source_coverage_snapshot"], "source coverage snapshot")
+            if snapshot != context["coverage"]["document"]:
+                issues.error("prepare.source_coverage_stale", "source-coverage.snapshot.json differs from the audited independent inventory")
         build_manifest_path = Path(args.work) / "deck-build.json"
         if not build_manifest_path.is_file():
             issues.error("build.manifest_missing", "deck-build.json is missing; original/output provenance cannot be matched")
@@ -2733,6 +3220,7 @@ def audit_early_artifacts(args, context, issues):
             manifest = read_json_object(build_manifest_path, "deck build manifest")
             report["build_manifest"] = str(build_manifest_path)
             if (manifest.get("storyboard_sha256") != context["storyboard_sha256"] or
+                    manifest.get("source_coverage_sha256") != context["coverage"]["sha256"] or
                     manifest.get("deck_sha256") != sha256_file(args.deck) or
                     manifest.get("pptx_sha256") != sha256_file(args.pptx)):
                 issues.error("build.stale_manifest", "deck-build.json hashes do not match current storyboard/original/output")
@@ -2783,6 +3271,8 @@ def command_audit(args):
         "schema_version": "1.0", "created_at": utc_now(), "status": status,
         "case_id": context["storyboard"]["case_id"] if context else None,
         "storyboard_sha256": context["storyboard_sha256"] if context else None,
+        "source_coverage_sha256": context["coverage"]["sha256"] if context else None,
+        "coverage_summary": ppt_coverage.coverage_summary(context["coverage"], context["coverage_decisions"]) if context else None,
         "original_deck": str(Path(args.deck).resolve()), "pptx": str(Path(args.pptx).resolve()),
         "pptx_sha256": sha256_file(args.pptx) if Path(args.pptx).is_file() else None,
         "timing": {"planned_seconds": context["planned_seconds"] if context else None,
@@ -2814,6 +3304,17 @@ def build_parser():
     common(inspect_parser)
     inspect_parser.set_defaults(handler=command_inspect_deck)
 
+    scaffold = subparsers.add_parser("scaffold", help="write non-answer-bearing storyboard/coverage scaffolds from actual records")
+    scaffold.add_argument("--case", default="/input/case.json")
+    common(scaffold)
+    scaffold.set_defaults(handler=command_scaffold)
+
+    preflight = subparsers.add_parser("check-evidence", help="validate sources/evidence/coverage before writing slides")
+    preflight.add_argument("--storyboard", required=True, help="evidence-only JSON root; slides/frozen are not required")
+    preflight.add_argument("--case", default="/input/case.json")
+    common(preflight)
+    preflight.set_defaults(handler=command_check_evidence)
+
     prepare_parser = subparsers.add_parser("prepare", help="validate evidence first and write map, notes and snapshot")
     prepare_parser.add_argument("--storyboard", required=True)
     prepare_parser.add_argument("--case", default="/input/case.json")
@@ -2835,6 +3336,11 @@ def build_parser():
     export.add_argument("--png-dir", help="PNG directory (default: OUTPUT/PPTX_STEM-png)")
     common(export)
     export.set_defaults(handler=command_export)
+
+    review = subparsers.add_parser("review-template", help="create/refresh canonical visual-review entries from current PNG hashes")
+    review.add_argument("--storyboard", required=True)
+    common(review)
+    review.set_defaults(handler=command_review_template)
 
     audit = subparsers.add_parser("audit", help="audit evidence, OOXML, editability, geometry, rendering and review")
     audit.add_argument("--storyboard", required=True)
